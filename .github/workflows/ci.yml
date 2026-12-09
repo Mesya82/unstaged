@@ -89,6 +89,7 @@ jobs:
           cargo test --locked --release --target $env:RELEASE_TARGET
           $env:UNSTAGED_TEST_LANGUAGE_PACK_DIR = Join-Path $PWD 'target/language-packs'
           cargo test --locked --release --target $env:RELEASE_TARGET runtime_packs_highlight -- --ignored
+          $env:UNSTAGED_TS_FIXTURE = $env:GITHUB_WORKSPACE
           cargo test --locked --release --target $env:RELEASE_TARGET routes_only_component_template_text_to_angular -- --ignored
           cargo build --locked --release --target $env:RELEASE_TARGET
       - name: Prepare the portable executable and source information
