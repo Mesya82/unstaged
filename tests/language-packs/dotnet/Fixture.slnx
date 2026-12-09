@@ -1,0 +1,4 @@
+<Solution>
+  <Project Path="ReviewApp/ReviewApp.csproj" />
+  <Project Path="ReviewLibrary/ReviewLibrary.csproj" />
+</Solution>

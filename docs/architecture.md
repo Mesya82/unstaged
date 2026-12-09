@@ -1,0 +1,110 @@
+# Unstaged architecture
+
+Unstaged is a desktop Git client with code navigation in diffs. The preview keeps Git review read-only. One Rust package builds one GPUI desktop executable. The portable Windows distribution supports native worktrees and Linux worktrees inside WSL. Syntax packs are optional ZIPs, and language servers run in the selected worktree's environment. [Functional specification](functional-spec.md) · [Desktop stack decision](adr-001-desktop-git-wsl-lsp.md) · [Architecture decision](adr-002-application-architecture.md)
+
+## Source map
+
+The parent file names the capability and exposes its caller-facing operations. Child files own its implementation. The app assembles the capabilities with direct calls and GPUI tasks.
+
+| Path | Owns |
+| --- | --- |
+| [`main.rs`](../src/main.rs), [`app.rs`](../src/app.rs) | Binary entry point, argument handling, GPUI initialization, one `Review` entity per window |
+| [`app/worktree.rs`](../src/app/worktree.rs) | Open and refresh tasks, published repository and change list, change notification |
+| [`app/diff.rs`](../src/app/diff.rs) | Selection, diff preparation, split/unified mode, prefetch and cache, GPUI diff snapshots |
+| [`app/navigation.rs`](../src/app/navigation.rs) | Approval scope, bounded server reuse, Ctrl-click, destination and Back |
+| [`app/view.rs`](../src/app/view.rs), [`app/changes_view.rs`](../src/app/changes_view.rs) | Window layout, toolbar, banners, resizable sidebar, virtualized flat and tree rows |
+| [`app/language_settings.rs`](../src/app/language_settings.rs) | Languages dialog, pack actions, catalog activation and displayed diff rehighlighting |
+| [`app/comments.rs`](../src/app/comments.rs), [`app/comments/`](../src/app/comments) | Draft actions and state, source resolution for anchors, editor and review-panel views |
+| [`repository.rs`](../src/repository.rs), [`repository/`](../src/repository) | `Repository`, `Change`, `FileRevision`, Git invocations and parsing, file reads, host routing and WSL transport |
+| [`languages.rs`](../src/languages.rs), [`languages/`](../src/languages) | Catalog API, syntax selection, project detection, profiles and archives, Wasm and LSP runtimes |
+| [`review_notes.rs`](../src/review_notes.rs), [`review_notes/`](../src/review_notes) | `Draft`, `Note`, `Anchor`, source matching, versioned storage, Markdown serialization |
+| [`app_data.rs`](../src/app_data.rs) | Platform-specific app-data root for both reviews and managed language packs |
+
+## Dependency direction
+
+```mermaid
+flowchart TD
+    Main[main] --> App[app]
+    App --> Repo[repository]
+    App --> Languages[languages]
+    App --> Notes[review_notes]
+    Languages --> Repo
+    Languages --> Data[app_data]
+    Notes --> Data
+```
+
+`app` owns GPUI window and diff types. `languages/syntax.rs` owns the GPUI Kit registry and parser-factory integration. The repository, language protocol, pack storage, and notes logic are callable without a window. The view uses `Change` and `FileRevision` directly. Keep types private unless a caller needs them through the parent module. Use a standard `name.rs` file with a `name/` directory when it gains children.
+
+## Review window and background work
+
+`Review` composes `Worktree`, `DiffPane`, `Navigation`, `ChangesSidebar`, `LanguageSettings`, and `ReviewNotes`. Inputs dispatch methods on `Review`. Keep the state and transitions in their feature file and publish results on the GPUI thread. Git, file I/O, grammar compilation, and server waits run on background workers.
+
+| State | Identity and invalidation |
+| --- | --- |
+| Worktree | A `Repository` holds the host, worktree root, and resolved baseline. Each successful scan publishes a new immutable `Arc<[Change]>` with that repository. Its order gives the sidebar and diff their indexes. The scan task owns the right to publish its result. |
+| Selected file | A `FileDiff` holds an index, prepared `DiffSnapshot`, and GPUI diff entity. The snapshot carries a file revision and estimated cost. A refresh cancels file work and clears the cache. A new catalog generation cancels affected file work and rehighlights the current diff. |
+| Definition | A lookup captures the origin diff, live file revision, published change list, catalog, and approval. Selection, refresh, or revocation drops the continuation. Publication also verifies the origin snapshot and approval identity. |
+| Comments | Draft loading and edits use a review generation scoped to the current worktree and scan. Captured ranges are checked against the source revision. Store revisions guard saves from concurrent writers. |
+
+Opening a CLI path can start a scan while GPUI initializes. Refresh reuses the worktree, restores the selected path when possible, and reconciles comments. The displayed-file watcher polls its revision every two seconds while the view is eligible. A change sets **Changes available** and keeps the visible diff until the user refreshes. The watcher ties its result to the diff entity it inspected.
+
+On selection, `app/diff.rs` reuses a prepared diff or loads a bounded patch on a worker. It verifies the file revision around the read, checking the old name too for a rename. It parses the patch into GPUI Kit `DiffFile`s and asks the languages facade for the syntax name. `app/diff/hunks.rs` indexes the edit runs in the validated patch so the arrows can stop at file boundaries. The pending file selection carries the first or last hunk to reveal after opening. Publication checks the change-list identity and catalog generation. The cache keeps up to six prepared files within an estimated 24 MiB. Adjacent prefetch uses the same path and yields to explicit file selection.
+
+## Repository and execution host
+
+`Repository::open` and `refresh` return the resolved repository and typed changes. `repository/git.rs` owns subprocess limits, read-only Git flags, and NUL-delimited parsing. The scan combines porcelain v2 status with raw and numstat output against the resolved HEAD. It includes staged, unstaged, conflicted, and untracked paths. Keep one `Change` per review destination, a distinct old path for a detected rename, and optional line totals for binary and special entries.
+
+`repository/source.rs` owns bounded source reads and revisions. Working paths must stay inside the worktree after symlink resolution. Baseline reads resolve objects from the saved commit or empty-tree baseline. Use `source_revision` for the file served to LSP and `file_revision` for the displayed path. The current caps are 2 MiB for source and 5 MiB for Git output. Preserve Git path arguments literally and keep the existing subprocess flags when adding repository operations.
+
+`repository/host.rs` recognizes `\\wsl.localhost\<distro>\…` and `\\wsl$\<distro>\…` as picker aliases for Linux roots. The worktree identity includes the distro. Keep path containment, case, and file URI rules in the worktree's namespace. Local processes use the native current directory. For WSL, Git and source reads use `repository/wsl.rs` and the embedded `wsl.sh`, while language servers use a stdio process launched through `wsl.exe` in the same distro.
+
+The WSL bridge keeps one shared connection per repository. Requests contain NUL-delimited directory, operation, argument count, and arguments. Responses carry exit status and bounded stdout/stderr lengths, followed by those bytes. Both sides must agree on framing. The transport handles deadlines and process cleanup, and the helper cleans its scratch directory when its input closes. Keep this boundary private to `repository`.
+
+## Language packs, syntax, and navigation
+
+### Pack lifecycle
+
+`languages/manifest.rs` owns versioned manifest types and declarative syntax and server options. `languages/packs.rs` reads ZIP metadata and declared assets, checks paths and sizes, and verifies dependencies and identity. `languages/wasm.rs` validates grammar bytes for import and the runtime loader. `languages/packs/storage.rs` owns discovery, installation, and removal. A portable `language-packs/` directory beside the executable takes precedence over managed app data. Unstaged reads those ZIPs in place. A managed import stages and validates ZIPs, then publishes them with the existing lock and dependency order. A successful dependency can remain installed if a later archive fails to commit. [Pack format and build instructions](../packs/README.md)
+
+The app compares a replacement catalog to the previous one by ordered pack digests through `Catalog::advance_generation`. The Languages dialog sees installed names, IDs, problems, and mode. Archive handles and manifest contents belong to the language subsystem. Official GitHub downloads can reuse the archive validator and storage entry point when implemented. [Download plan](language-pack-download-plan.md)
+
+### Syntax
+
+`languages::language_for` matches path suffixes, extensions, and project markers. `languages/syntax.rs` owns the process-wide grammar cache and parser registry. It lazily loads the needed Wasm grammar and registered query injections, reuses resources by pack digest, and handles catalog invalidation. An unavailable grammar or unsupported file degrades to plain text. The app passes a syntax name to the diff widget. Grammar code runs in the restricted Tree-sitter Wasm environment. [Syntax runtime](../src/languages/syntax.rs) · [Byte validation](../src/languages/wasm.rs)
+
+### Navigation
+
+1. A Ctrl-click on the working side of a diff captures an `Origin` with path, line, byte offset, and displayed text. `app/navigation.rs` checks the current diff, asks for permission on first use, and scopes it to root, distro, and catalog generation. Refresh of the same scope preserves approval. A worktree or catalog change, manual disable, or window close revokes it.
+2. `languages::find_project` chooses a matching profile and project root. Framework profiles get first chance to match. `languages/lsp.rs` detects Angular inline template positions using the TypeScript parser, while external templates match their own file rules. `languages/lsp/launch.rs` resolves the host command and arguments. Only the approved spawn callback creates the server process.
+3. `languages/lsp/session.rs` initializes the server, synchronizes live working files, and exchanges bounded JSON-RPC messages over stdio. `locations.rs` owns path and URI translation and UTF-16 offsets. The app can reuse up to two sessions in the active approval scope, warms an eligible file after approval, and expires idle sessions after two minutes.
+4. The worker verifies source freshness, then the app looks up the definition path in the current change list. A changed target reuses or opens its diff and records one Back destination. An allowed unchanged target opens the read-only source preview. An obsolete cached target requires refresh. A historical document needs a separate revision context before live LSP can support it.
+
+Adding a language usually means adding a manifest, grammar, queries, and a fixture under `packs/` and `tests/`. Change server launch code for a real host requirement. Change project selection for a new routing rule. Keep client framing and document sync common across profiles.
+
+## Comments and storage
+
+`app/comments.rs` owns the active draft, editor and save actions, and review-panel state. `app/comments/anchors.rs` converts GPUI selections into file or range anchors and obtains baseline or worktree content through `Repository`. It groups reconciliation by source path and side. `app/comments/view.rs` renders the composer, inline annotations, review list, and Markdown preview.
+
+`review_notes.rs` owns the schema types and anchor matching against source text. Preserve baseline, old path on renamed files, side, line range, fingerprint, and excerpt when editing this logic. Match the original range first and relocate only when the match is unambiguous. Outdated notes remain in the draft and can be reattached.
+
+`review_notes/store.rs` stores versioned JSON in `reviews/` under the app-data directory, using a hash of the worktree key as the filename. A bounded read, a revision check under lock, and an atomic replacement protect existing drafts. `review_notes/markdown.rs` turns anchors and their current status into a review for clipboard copy. The app owns the clipboard operation.
+
+`app_data.rs` resolves `%LOCALAPPDATA%/Unstaged` on Windows, `~/Library/Application Support/unstaged` on macOS, and `$XDG_DATA_HOME/unstaged` or `~/.local/share/unstaged` on Linux. Drafts and managed packs are stored there. Windows language-server discovery checks `%LOCALAPPDATA%/Unstaged/tools/node/node_modules` and the user's npm directory. Opening the portable executable and reading adjacent packs require no installer.
+
+## Where to make common changes
+
+| Change | Start here |
+| --- | --- |
+| Incorrect rename or line totals | `repository/git.rs` and `repository/tests.rs`. Sidebar rendering uses the typed change. |
+| Refresh indicator or stale selection | `app/worktree.rs` and `app/diff.rs`. Check which worktree generation and file entity can publish. |
+| Wrong definition pane or Back behavior | `app/navigation.rs`. For path and character mismatches, inspect `languages/lsp/locations.rs`. |
+| Wrong comment location after refresh | `app/comments/anchors.rs` for inputs and `review_notes.rs` for matching. |
+| History | Add commit and patch reads under `repository/`, then reuse the existing diff adapter in an app view. |
+
+## Verification
+
+Run `cargo fmt --all -- --check` and `cargo test --locked`. Unit tests sit with their owner. Repository fixtures exercise real Git and the WSL protocol with Bash, and app navigation tests cover stale targets and approval revocation. A synthetic repository is available through `python3 tests/create_review_fixture.py <new-directory>`.
+
+Language integration tests are marked ignored because they use generated ZIPs and installed servers. Set `UNSTAGED_TEST_LANGUAGE_PACK_DIR` to the ZIP directory and `UNSTAGED_TS_FIXTURE`, `UNSTAGED_CSHARP_FIXTURE`, or `UNSTAGED_ANGULAR_FIXTURE` to the applicable worktree, then run `cargo test --locked <test-name> -- --ignored`. Run the runtime syntax test separately from LSP fixtures because it changes the process-wide registry. [Language fixture setup](../tests/language-packs/README.md)
+
+Cross-build the x64 Windows release using the [pinned toolchain and shader instructions](implementation-plan.md#build-windows-prototypes-from-wsl). For Windows qualification, launch the release in Explorer with adjacent ZIPs, open native and WSL worktrees, exercise first highlighting, definition and Back, comments and clipboard, and refresh after an external edit. Check normal and high-DPI screenshots. Compare startup, file switches, warm navigation, and idle footprint against the same fixture and build settings. [Performance gates](implementation-plan.md#performance-and-correctness-gates) · [UI checks](implementation-plan.md#automated-ui-verification)

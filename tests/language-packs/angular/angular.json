@@ -1,0 +1,18 @@
+{
+  "version": 1,
+  "projects": {
+    "navigation-fixture": {
+      "projectType": "application",
+      "root": "",
+      "sourceRoot": "src",
+      "architect": {
+        "build": {
+          "builder": "@angular/build:application",
+          "options": {
+            "tsConfig": "tsconfig.json"
+          }
+        }
+      }
+    }
+  }
+}

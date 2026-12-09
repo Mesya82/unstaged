@@ -1,0 +1,115 @@
+name: Build and verify
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+  workflow_call:
+
+permissions:
+  contents: read
+
+env:
+  RUSTUP_TOOLCHAIN: '1.100.1'
+  CARGO_INCREMENTAL: '0'
+
+jobs:
+  packs:
+    name: Build language packs
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install Rust and verify the WASI SDK
+        shell: bash
+        run: |
+          rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal
+          archive=wasi-sdk-25.0-x86_64-linux.tar.gz
+          cd "$RUNNER_TEMP"
+          curl --fail --silent --show-error --location --retry 3 \
+            --output "$archive" "https://github.com/WebAssembly/wasi-sdk/releases/download/wasi-sdk-25/$archive"
+          echo "52640dde13599bf127a95499e61d6d640256119456d1af8897ab6725bcf3d89c  $archive" | sha256sum --check
+          tar -xzf "$archive"
+      - name: Build and validate the Wasm ZIPs
+        run: python3 tools/build_language_packs.py --fetch --wasi-sdk "$RUNNER_TEMP/wasi-sdk-25.0-x86_64-linux"
+      - name: Upload language packs
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: wasm-language-packs
+          path: target/language-packs/unstaged-*-wasm.zip
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 7
+
+  linux:
+    name: Linux checks
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            clang libclang-dev libfontconfig1-dev libvulkan-dev libwayland-dev \
+            libxkbcommon-dev libxkbcommon-x11-dev pkg-config
+          rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal --component rustfmt
+      - name: Check formatting and run tests
+        run: |
+          cargo fmt --all -- --check
+          cargo test --locked
+
+  windows:
+    name: Windows x64 release build and tests
+    runs-on: windows-2025
+    needs: packs
+    timeout-minutes: 45
+    env:
+      RELEASE_TARGET: x86_64-pc-windows-msvc
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install Rust
+        run: rustup toolchain install $env:RUSTUP_TOOLCHAIN --profile minimal --target $env:RELEASE_TARGET
+      - name: Download the Wasm ZIPs
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: wasm-language-packs
+          path: target/language-packs
+      - name: Test and build with the Windows SDK
+        shell: pwsh
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          cargo test --locked --release --target $env:RELEASE_TARGET
+          $env:UNSTAGED_TEST_LANGUAGE_PACK_DIR = Join-Path $PWD 'target/language-packs'
+          cargo test --locked --release --target $env:RELEASE_TARGET runtime_packs_highlight -- --ignored
+          cargo test --locked --release --target $env:RELEASE_TARGET routes_only_component_template_text_to_angular -- --ignored
+          cargo build --locked --release --target $env:RELEASE_TARGET
+      - name: Prepare the portable executable and source information
+        shell: pwsh
+        run: |
+          $artifact = 'target/windows-x64'
+          New-Item -ItemType Directory -Path $artifact -Force | Out-Null
+          Copy-Item -Path "target/$env:RELEASE_TARGET/release/unstaged.exe", 'LICENSE' -Destination $artifact
+          @"
+          Unstaged is licensed under GPL-3.0-only.
+
+          Source and build scripts for this executable:
+          $env:GITHUB_SERVER_URL/$env:GITHUB_REPOSITORY/archive/$env:GITHUB_SHA.zip
+
+          Run cargo fetch --locked from that source tree to download the
+          dependency sources specified by its Cargo.lock from crates.io.
+          "@ | Set-Content -Path "$artifact/SOURCE.txt"
+      - name: Upload the portable executable
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: windows-x64-binary
+          path: target/windows-x64/
+          if-no-files-found: error
+          retention-days: 7

@@ -1,0 +1,337 @@
+use gpui_kit::{
+    base::{Disableable as _, StyledExt as _},
+    component::{
+        IconName,
+        button::{Button, ButtonVariants as _},
+        diff::{Diff, DiffDecoration, DiffLinePosition, DiffLineRange, DiffMode, DiffSide},
+        h_resizable, resizable_panel,
+        theme::ActiveTheme as _,
+    },
+    *,
+};
+
+use crate::languages::{Origin, has_navigation};
+
+use super::{Review, diff::HunkDirection};
+
+fn line_decoration(position: &DiffLinePosition, color: Hsla) -> DiffDecoration {
+    DiffDecoration::new(DiffLineRange::new(
+        position.path().clone(),
+        position.side(),
+        position.line(),
+        position.line(),
+    ))
+    .with_background(color)
+}
+
+impl Render for Review {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = cx.theme();
+        let window_width = window.viewport_size().width;
+        let narrow_review = window_width < px(1000.);
+        let compact_toolbar =
+            narrow_review || (self.show_review_panel() && window_width < px(1240.));
+        let header = div()
+            .flex()
+            .items_center()
+            .gap_4()
+            .h(px(48.))
+            .flex_shrink_0()
+            .px_4()
+            .border_b_1()
+            .border_color(theme.border)
+            .child(div().font_semibold().child("Unstaged"))
+            .child(
+                Button::new("open-folder")
+                    .label("Open folder")
+                    .disabled(self.worktree.is_scanning() || self.notes.saving())
+                    .on_click(cx.listener(|view, _, _, cx| view.choose_folder(cx))),
+            )
+            .children(self.worktree.repo.is_some().then(|| {
+                Button::new("refresh-changes")
+                    .label(if self.worktree.stale {
+                        "Changes available · Refresh"
+                    } else {
+                        "Refresh"
+                    })
+                    .disabled(self.worktree.is_scanning() || self.notes.saving())
+                    .on_click(cx.listener(|view, _, _, cx| view.scan(None, cx)))
+            }))
+            .children(self.worktree.repo.iter().map(|repo| {
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .truncate()
+                    .text_sm()
+                    .text_color(theme.muted_foreground)
+                    .child(repo.label())
+            }))
+            .child(self.language_button(cx))
+            .child(self.review_button(cx));
+
+        let diff = if let Some(source) = &self.navigation.source {
+            let location = format!(
+                "{} · Line {}",
+                source.position.path(),
+                source.position.line()
+            );
+            div()
+                .size_full()
+                .flex()
+                .flex_col()
+                .child(
+                    div()
+                        .flex()
+                        .gap_3()
+                        .items_center()
+                        .px_3()
+                        .py_2()
+                        .border_b_1()
+                        .border_color(theme.border)
+                        .child(
+                            Button::new("back-to-diff")
+                                .ghost()
+                                .label("Back to diff")
+                                .on_click(
+                                    cx.listener(|view, _, _, cx| view.back_from_definition(cx)),
+                                ),
+                        )
+                        .child(div().min_w_0().truncate().child(location)),
+                )
+                .child(
+                    div().min_h_0().flex_1().child(
+                        Diff::new(&source.view)
+                            .size_full()
+                            .header_visible(false)
+                            .decorations([line_decoration(&source.position, theme.selection)]),
+                    ),
+                )
+                .into_any_element()
+        } else if let Some(current) = &self.diff.current {
+            let mode = self.diff.mode;
+            let review = cx.weak_entity();
+            let jump_marker = self
+                .navigation
+                .jump
+                .as_ref()
+                .map(|jump| line_decoration(&jump.position, theme.selection.opacity(0.45)));
+            let hunk_marker = self
+                .diff
+                .hunk_position()
+                .map(|position| line_decoration(&position, theme.selection.opacity(0.45)));
+            let hunk_notice = self.diff.hunk_notice();
+            let can_step_hunk = self.can_step_hunk();
+            let navigation_available = self
+                .worktree
+                .changes
+                .get(current.index)
+                .zip(self.worktree.repo.as_ref())
+                .is_some_and(|(change, repo)| {
+                    has_navigation(&self.languages.catalog, repo, &change.path)
+                });
+            let hint = if self.worktree.is_scanning() {
+                Some("Refreshing changes…")
+            } else if self.diff.pending.is_some() {
+                Some("Loading diff…")
+            } else if self.navigation.is_looking_up() {
+                Some("Finding definition…")
+            } else {
+                hunk_notice
+                    .or(self.navigation.message.as_deref())
+                    .or(navigation_available.then_some("Ctrl-click a symbol"))
+            };
+            let document = Diff::new(&current.view)
+                .size_full()
+                .decorations(jump_marker.into_iter().chain(hunk_marker))
+                .on_text_click(move |hit, event, window, cx| {
+                    let position = hit.position();
+                    if !event.modifiers().control
+                        || position.side() != DiffSide::Modified
+                        || !navigation_available
+                    {
+                        return false;
+                    }
+                    let origin = Origin {
+                        path: position.path().to_string(),
+                        line: position.line(),
+                        offset: hit.offset(),
+                        text: hit.text().to_string(),
+                    };
+                    let _ = review.update(cx, |view, cx| view.go_to_definition(origin, window, cx));
+                    true
+                });
+            div()
+                .size_full()
+                .flex()
+                .flex_col()
+                .child(
+                    div()
+                        .flex()
+                        .gap_1()
+                        .items_center()
+                        .px_3()
+                        .py_2()
+                        .border_b_1()
+                        .border_color(theme.border)
+                        .children(self.navigation.jump.is_some().then(|| {
+                            Button::new("back-from-definition")
+                                .ghost()
+                                .label("Back")
+                                .disabled(self.navigation.is_looking_up())
+                                .on_click(
+                                    cx.listener(|view, _, _, cx| view.back_from_definition(cx)),
+                                )
+                        }))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .truncate()
+                                .text_sm()
+                                .text_color(theme.muted_foreground)
+                                .child("HEAD → Working tree"),
+                        )
+                        .child(self.file_comment_button(current, compact_toolbar, cx))
+                        .child(
+                            Button::new("previous-hunk")
+                                .ghost()
+                                .icon(IconName::ArrowUp)
+                                .accessibility_label("Previous hunk")
+                                .tooltip("Previous hunk")
+                                .disabled(!can_step_hunk)
+                                .on_click(cx.listener(|view, _, _, cx| {
+                                    view.step_hunk(HunkDirection::Previous, cx);
+                                })),
+                        )
+                        .child(
+                            Button::new("next-hunk")
+                                .ghost()
+                                .icon(IconName::ArrowDown)
+                                .accessibility_label("Next hunk")
+                                .tooltip("Next hunk")
+                                .disabled(!can_step_hunk)
+                                .on_click(cx.listener(|view, _, _, cx| {
+                                    view.step_hunk(HunkDirection::Next, cx);
+                                })),
+                        )
+                        .child(
+                            Button::new("diff-mode")
+                                .ghost()
+                                .label(if mode == DiffMode::Split {
+                                    if compact_toolbar {
+                                        "Inline"
+                                    } else {
+                                        "Inline view"
+                                    }
+                                } else {
+                                    if compact_toolbar {
+                                        "Split"
+                                    } else {
+                                        "Split view"
+                                    }
+                                })
+                                .on_click(cx.listener(|view, _, _, cx| view.toggle_diff_mode(cx))),
+                        ),
+                )
+                .children(hint.map(|hint| {
+                    div()
+                        .px_3()
+                        .py_1()
+                        .text_sm()
+                        .text_color(if hunk_notice == Some(hint) {
+                            theme.foreground
+                        } else {
+                            theme.muted_foreground
+                        })
+                        .child(hint.to_owned())
+                }))
+                .child(
+                    div()
+                        .min_h_0()
+                        .flex_1()
+                        .capture_any_mouse_down(
+                            cx.listener(|view, _, _, cx| view.reset_hunk_position(cx)),
+                        )
+                        .capture_key_down(
+                            cx.listener(|view, _, _, cx| view.reset_hunk_position(cx)),
+                        )
+                        .child(self.annotate_diff(document, current, cx)),
+                )
+                .into_any_element()
+        } else {
+            let message = if self.worktree.is_scanning() {
+                "Reading worktree…"
+            } else if self.diff.pending.is_some() {
+                "Loading diff…"
+            } else if let Some(message) = &self.worktree.message {
+                message
+            } else if self.worktree.repo.is_some() {
+                "No uncommitted changes."
+            } else {
+                "Open a Git worktree to review its changes."
+            };
+            div()
+                .size_full()
+                .flex()
+                .items_center()
+                .justify_center()
+                .px_6()
+                .text_color(theme.muted_foreground)
+                .child(message.to_owned())
+                .into_any_element()
+        };
+
+        let diff = div().size_full().min_w_0().min_h_0().child(diff);
+        let worktree = if let Some(sidebar) = self.changes_sidebar(cx) {
+            let available = if self.show_review_panel() && !narrow_review {
+                window_width - px(332.)
+            } else {
+                window_width
+            };
+            let min = px(208.).min(available * 0.4);
+            let max = (available * 0.6).min((available - px(392.)).max(min));
+            let panes = h_resizable("worktree-panes")
+                .child(
+                    resizable_panel()
+                        .size(px(272.))
+                        .fixed()
+                        .size_range(min..max)
+                        .child(sidebar),
+                )
+                .child(resizable_panel().child(diff));
+            div()
+                .flex_1()
+                .min_w_0()
+                .min_h_0()
+                .child(panes)
+                .into_any_element()
+        } else {
+            div()
+                .flex_1()
+                .min_w_0()
+                .min_h_0()
+                .child(diff)
+                .into_any_element()
+        };
+
+        div()
+            .size_full()
+            .flex()
+            .flex_col()
+            .bg(theme.background)
+            .text_color(theme.foreground)
+            .child(header)
+            .child(
+                div()
+                    .relative()
+                    .flex()
+                    .flex_1()
+                    .min_h_0()
+                    .child(worktree)
+                    .children(
+                        self.show_review_panel()
+                            .then(|| self.review_panel(narrow_review, cx)),
+                    ),
+            )
+    }
+}
