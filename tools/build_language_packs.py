@@ -11,6 +11,7 @@ import tempfile
 import zipfile
 
 VERSIONS = {"typescript": "0.23.2", "javascript": "0.23.1", "html": "0.23.2", "css": "0.23.2", "c-sharp": "0.23.5", "angular-html": "1.0.1"}
+COMPONENT_VERSION = "0.13.0"
 INLINE = '''
 ((decorator (call_expression function: (identifier) @_decorator
   arguments: (arguments (object (pair key: (property_identifier) @_property
@@ -58,11 +59,12 @@ def build(args):
             manifest = Path(temporary)
             (manifest / "src").mkdir()
             (manifest / "src/lib.rs").write_text("")
-            dependencies = "\n".join(f'tree-sitter-{name} = "={version}"' for name, version in VERSIONS.items())
-            (manifest / "Cargo.toml").write_text('[package]\nname="unstaged-grammar-sources"\nversion="0.0.0"\nedition="2024"\n[dependencies]\n' + dependencies)
+            dependencies = [f'tree-sitter-{name} = "={version}"' for name, version in VERSIONS.items()]
+            dependencies.append(f'gpui-component = {{ version = "={COMPONENT_VERSION}", default-features = false }}')
+            (manifest / "Cargo.toml").write_text('[package]\nname="unstaged-grammar-sources"\nversion="0.0.0"\nedition="2024"\n[dependencies]\n' + "\n".join(dependencies) + "\n")
             subprocess.run(["cargo", "fetch", "--manifest-path", str(manifest / "Cargo.toml")], check=True)
     registry = args.registry.resolve()
-    component = sources(registry, "gpui-component", "0.13.0") / "src/highlighter/languages"
+    component = sources(registry, "gpui-component", COMPONENT_VERSION) / "src/highlighter/languages"
     crates = {name: sources(registry, "tree-sitter-" + name, version) for name, version in VERSIONS.items()}
     compiler = args.wasi_sdk.resolve() / "bin" / ("clang.exe" if os.name == "nt" else "clang")
     if not compiler.is_file():
