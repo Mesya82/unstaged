@@ -2,6 +2,8 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
+use serde::{Deserialize, Serialize};
+
 mod git;
 mod host;
 mod source;
@@ -48,6 +50,12 @@ impl Change {
 
 pub use source::FileRevision;
 
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub(crate) struct WorktreeLocation {
+    pub(crate) directory: PathBuf,
+    pub(crate) distro: Option<String>,
+}
+
 #[derive(Clone, Debug)]
 pub struct Repository {
     pub(crate) directory: PathBuf,
@@ -61,6 +69,18 @@ pub struct Repository {
 impl Repository {
     pub fn open(directory: PathBuf) -> Result<(Self, Vec<Change>)> {
         let (directory, distro) = host::location(directory)?;
+        Self::open_at(WorktreeLocation { directory, distro })
+    }
+
+    pub(crate) fn location(&self) -> WorktreeLocation {
+        WorktreeLocation {
+            directory: self.directory.clone(),
+            distro: self.distro.clone(),
+        }
+    }
+
+    pub(crate) fn open_at(location: WorktreeLocation) -> Result<(Self, Vec<Change>)> {
+        let WorktreeLocation { directory, distro } = location;
         let wsl = distro.as_ref().map(|_| Arc::new(wsl::Transport::default()));
         let mut repo = Self {
             directory,

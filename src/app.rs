@@ -3,6 +3,7 @@ mod comments;
 mod diff;
 mod language_settings;
 mod navigation;
+mod recent_folders;
 mod view;
 mod worktree;
 
@@ -18,12 +19,14 @@ use self::{
     diff::DiffPane,
     language_settings::LanguageSettings,
     navigation::Navigation,
+    recent_folders::RecentFolders,
     worktree::{Worktree, WorktreeScan},
 };
 
 #[derive(Default)]
 struct Review {
     worktree: Worktree,
+    recent: RecentFolders,
     diff: DiffPane,
     navigation: Navigation,
     sidebar: ChangesSidebar,
@@ -34,11 +37,13 @@ struct Review {
 impl Review {
     fn new(startup: Option<mpsc::Receiver<WorktreeScan>>, cx: &mut Context<Self>) -> Self {
         let mut review = Self::default();
+        review.load_recent_folders(cx);
         review.load_languages(cx);
         if let Some(startup) = startup {
             review.load_worktree(
                 move || startup.recv().map_err(|error| error.to_string())?,
                 None,
+                true,
                 cx,
             );
         }
