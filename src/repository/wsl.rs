@@ -5,6 +5,7 @@ use std::sync::{Mutex, mpsc};
 use std::time::{Duration, Instant};
 
 const REPLY_TIMEOUT: Duration = Duration::from_secs(40);
+const BRIDGE_SCRIPT: &str = include_str!("wsl.sh");
 
 #[derive(Debug, Default)]
 pub(super) struct Transport {
@@ -63,7 +64,7 @@ fn bridge_command(repo: &Repository) -> Command {
         "--noprofile",
         "--norc",
         "-c",
-        include_str!("wsl.sh"),
+        BRIDGE_SCRIPT,
     ]);
     command
 }
@@ -211,6 +212,12 @@ impl Reply {
     }
 }
 
+#[cfg(test)]
+#[test]
+fn embeds_a_bash_script_with_lf_line_endings() {
+    assert!(!BRIDGE_SCRIPT.contains('\r'));
+}
+
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
@@ -235,7 +242,7 @@ mod tests {
         let path = "line\n$(echo no) \"'\n";
         fs::write(root.join(path), b"first").unwrap();
         let mut command = Command::new("/bin/bash");
-        command.args(["--noprofile", "--norc", "-c", include_str!("wsl.sh")]);
+        command.args(["--noprofile", "--norc", "-c", BRIDGE_SCRIPT]);
         let mut connection = Connection::start(command).unwrap();
         let root_path = root.to_str().unwrap();
         let read = connection
