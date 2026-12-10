@@ -395,9 +395,6 @@ impl Review {
     }
 
     fn confirm_navigation(&self, origin: Origin, window: &mut Window, cx: &mut Context<Self>) {
-        if self.languages.working {
-            return;
-        }
         let (Some(repo), Some(current)) = (&self.worktree.repo, &self.diff.current) else {
             return;
         };
@@ -430,8 +427,7 @@ impl Review {
                         else {
                             return;
                         };
-                        if review.languages.working
-                            || !Arc::ptr_eq(&file.snapshot, &snapshot)
+                        if !Arc::ptr_eq(&file.snapshot, &snapshot)
                             || !scope.matches(
                                 &repo.directory,
                                 repo.distro.as_deref(),

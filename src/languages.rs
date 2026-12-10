@@ -6,6 +6,7 @@ mod wasm;
 
 use crate::repository::{FileRevision, OUTDATED, Repository, Result};
 pub(crate) use lsp::{Definition, Origin, Project, Session, source_position};
+pub(crate) use packs::official::{OfficialCatalog, OfficialStatus, discover_packs};
 pub(crate) use packs::{Catalog, install, load, remove};
 use std::path::Path;
 

@@ -28,6 +28,7 @@ pub struct Pack {
 pub struct Catalog {
     pub generation: u64,
     pub(super) packs: Vec<Pack>,
+    present_ids: HashSet<String>,
     pub problems: Vec<String>,
     pub portable: bool,
 }
@@ -207,6 +208,7 @@ fn validate_members(archive: &mut ZipArchive<File>, assets: &HashSet<&str>) -> R
     Ok(())
 }
 
+pub(super) mod official;
 mod storage;
 #[cfg(test)]
 use storage::*;

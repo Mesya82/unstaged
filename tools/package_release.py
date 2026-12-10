@@ -4,13 +4,76 @@
 import argparse
 import hashlib
 import json
+import re
 import shutil
 import tomllib
+import unicodedata
 from pathlib import Path
 from zipfile import ZIP_DEFLATED, ZipFile
 
 ROOT = Path(__file__).resolve().parents[1]
-PACKS = ("unstaged-typescript-wasm.zip", "unstaged-csharp-wasm.zip", "unstaged-angular-wasm.zip")
+ZIP_LIMIT = 64 * 1024 * 1024
+CATALOG_LIMIT = 1024 * 1024
+
+
+def valid_id(value: object) -> bool:
+    return (
+        isinstance(value, str)
+        and re.fullmatch(r"[a-z][a-z0-9-]{0,59}", value) is not None
+        and value not in {"aux", "con", "nul", "prn"}
+        and re.fullmatch(r"(?:com|lpt)[0-9]", value) is None
+    )
+
+
+def pack_catalog(paths: list[Path]) -> bytes:
+    if not paths or len(paths) > 256:
+        raise ValueError("A release must contain between 1 and 256 language packs.")
+    entries = []
+    for path in paths:
+        size = path.stat().st_size
+        if not 0 < size <= ZIP_LIMIT:
+            raise ValueError(f"Invalid language pack size: {path}")
+        with ZipFile(path) as archive:
+            manifests = [entry for entry in archive.infolist() if entry.filename == "manifest.json"]
+            if len(manifests) != 1 or manifests[0].file_size > 64 * 1024:
+                raise ValueError(f"Invalid language pack manifest: {path}")
+            manifest = json.loads(archive.read(manifests[0]))
+        if not isinstance(manifest, dict):
+            raise ValueError(f"Invalid language pack manifest: {path}")
+        pack_id, name = manifest.get("id"), manifest.get("name")
+        dependencies = manifest.get("dependencies", [])
+        if (
+            type(manifest.get("schema")) is not int or manifest["schema"] != 2
+            or not valid_id(pack_id) or path.name != f"unstaged-{pack_id}-wasm.zip"
+            or not isinstance(name, str) or not name.strip()
+            or any(unicodedata.category(char) == "Cc" for char in name)
+            or len(name.encode("utf-8")) > 256
+            or not isinstance(dependencies, list)
+            or any(not valid_id(dep) for dep in dependencies)
+            or len(set(dependencies)) != len(dependencies)
+        ):
+            raise ValueError(f"Invalid language pack metadata: {path}")
+        with path.open("rb") as asset:
+            digest = hashlib.file_digest(asset, "sha256").hexdigest()
+        entries.append(dict(id=pack_id, name=name, asset=path.name, size=size,
+                            sha256=digest, dependencies=dependencies))
+
+    ids = {entry["id"] for entry in entries}
+    if len(ids) != len(entries):
+        raise ValueError("Duplicate language pack IDs.")
+    remaining = {entry["id"]: set(entry["dependencies"]) for entry in entries}
+    if any(not dependencies <= ids for dependencies in remaining.values()):
+        raise ValueError("A language pack dependency is missing.")
+    while remaining:
+        ready = {pack_id for pack_id, dependencies in remaining.items() if not dependencies}
+        if not ready:
+            raise ValueError("Language pack dependencies contain a cycle.")
+        remaining = {pack_id: dependencies - ready for pack_id, dependencies in remaining.items()
+                     if pack_id not in ready}
+    result = (json.dumps({"schema": 1, "packs": entries}, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
+    if len(result) > CATALOG_LIMIT:
+        raise ValueError("The language pack catalog is too large.")
+    return result
 
 
 def third_party_notices(path: Path, project: str) -> str:
@@ -38,10 +101,11 @@ def package(inputs: Path, output: Path) -> None:
     license_path = ROOT / "LICENSE"
     readme = ROOT / "README.md"
     source = inputs / f"{project['name']}-source.tar.gz"
-    packs = [inputs / "packs" / name for name in PACKS]
+    packs = sorted((inputs / "packs").glob("unstaged-*-wasm.zip"))
     for path in [executable, license_path, readme, source, *packs]:
         if not path.is_file() or path.stat().st_size == 0:
             raise ValueError(f"Missing or empty release input: {path}")
+    catalog = pack_catalog(packs)
     notices = third_party_notices(inputs / "licenses.json", project["name"])
 
     output.mkdir(parents=True)
@@ -53,6 +117,8 @@ def package(inputs: Path, output: Path) -> None:
         archive.writestr("SOURCE.txt", f"Download {source.name} alongside this ZIP for the corresponding source.\n")
     for path in [source, *packs]:
         shutil.copyfile(path, output / path.name)
+
+    (output / "pack-catalog-v2.json").write_bytes(catalog)
 
     checksums = []
     for path in sorted(output.iterdir()):

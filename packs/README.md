@@ -13,14 +13,17 @@ packs**. Unstaged reads these ZIPs in place and loads the grammars into memory a
 needed. To remove a portable pack, delete its ZIP and reload. An adjacent folder
 makes Unstaged use only the packs in that folder, even when it is empty.
 
-With no adjacent folder, use **Languages → Install packs…** to import one or more
+With no adjacent folder, use **Languages → Install local ZIPs…** to import one or more
 ZIPs into app data, and **Remove** to uninstall them. Include TypeScript when
 adding Angular.
 The same Wasm ZIP works on Windows and Linux, including Windows Unstaged browsing
 a WSL worktree. For Ctrl-click, set up the server in the environment hosting the
 worktree.
 
-In-app downloads from GitHub Releases are planned. [Official language pack download plan](../docs/language-pack-download-plan.md)
+Open **Languages** to see official packs from GitHub Releases. Select the packs
+you want and choose **Download**. Unstaged includes missing dependencies and
+reloads the packs after saving them. Use **Refresh** to check for packs added
+since you opened the panel. [How downloads work](../docs/language-pack-download-plan.md)
 
 | Pack | Server setup |
 | --- | --- |
