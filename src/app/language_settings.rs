@@ -1,3 +1,5 @@
+mod official;
+
 use std::sync::Arc;
 
 use gpui_kit::{
@@ -26,6 +28,9 @@ pub(super) struct LanguageSettings {
     pub(super) catalog: Arc<Catalog>,
     pub(super) working: bool,
     error: Option<String>,
+    operation: Option<Task<()>>,
+    rehighlighting: Option<Task<()>>,
+    official: official::Downloads,
 }
 
 impl Review {
@@ -43,34 +48,36 @@ impl Review {
         }
         self.languages.working = true;
         self.languages.error = None;
-        self.revoke_navigation();
-        self.diff.clear_hunk_position();
         cx.notify();
-        cx.spawn(async move |view, cx| {
+        self.languages.operation = Some(cx.spawn(async move |view, cx| {
             let result = cx
                 .background_executor()
                 .spawn(async move { change() })
                 .await;
             let _ = view.update(cx, |view, cx| {
                 view.languages.working = false;
+                view.languages.operation = None;
+                view.languages.official.cancel = None;
                 match result {
                     Ok(catalog) => view.apply_languages(catalog, cx),
                     Err(error) => view.languages.error = Some(error),
                 }
                 cx.notify();
             });
-        })
-        .detach();
+        }));
     }
 
     fn apply_languages(&mut self, mut catalog: Catalog, cx: &mut Context<Self>) {
         let changed = catalog.advance_generation(&self.languages.catalog);
         let catalog = Arc::new(catalog);
+        self.languages.official.prune_selection(&catalog);
         self.languages.catalog = catalog.clone();
         if !changed {
             return;
         }
+        self.languages.rehighlighting = None;
         self.revoke_navigation();
+        self.diff.clear_hunk_position();
         self.diff.cache.clear();
         self.navigation.jump = None;
         self.diff.loading = None;
@@ -91,7 +98,7 @@ impl Review {
         if current.is_none() && source.is_none() {
             return;
         }
-        cx.spawn(async move |view, cx| {
+        self.languages.rehighlighting = Some(cx.spawn(async move |view, cx| {
             let generation = catalog.generation;
             let (current, source) = cx
                 .background_executor()
@@ -142,17 +149,20 @@ impl Review {
                         diff.scroll_to_line(position, cx);
                     });
                 }
+                review.languages.rehighlighting = None;
                 cx.notify();
             });
-        })
-        .detach();
+        }));
     }
 
     pub(super) fn language_button(&self, cx: &Context<Self>) -> Button {
         Button::new("language-settings")
             .ghost()
             .label("Languages")
-            .on_click(cx.listener(|_, _, window, cx| {
+            .on_click(cx.listener(|review, _, window, cx| {
+                if !review.languages.official.requested {
+                    review.discover_language_packs(cx);
+                }
                 let view = cx.weak_entity();
                 window.open_dialog(cx, move |dialog, _, cx| {
                     let content = view
@@ -162,7 +172,7 @@ impl Review {
                         .ok();
                     dialog
                         .title("Language packs")
-                        .max_w(px(520.))
+                        .max_w(px(600.))
                         .children(content)
                 });
             }))
@@ -181,7 +191,9 @@ impl Review {
                 } else {
                     "Install trusted ZIPs here, or put them in a language-packs folder beside the app and reload."
                 }))
-            .child(div().id("installed-languages").max_h(px(320.)).overflow_y_scroll()
+            .child(self.official_language_packs(view.clone(), cx))
+            .child(div().font_medium().child("Installed packs"))
+            .child(div().id("installed-languages").max_h(px(160.)).overflow_y_scroll()
                 .children((catalog.installed().len() == 0).then(|| {
                     div().p_3().text_sm().rounded(theme.radius).bg(theme.muted).child(if settings.working {
                         "Checking language packs…"
@@ -236,7 +248,7 @@ impl Review {
                         let _ = reload.update(cx, |review, cx| review.load_languages(cx));
                     }))
                 .when(!catalog.portable, |actions| actions.child(
-                    Button::new("install-language").primary().label("Install packs…")
+                    Button::new("install-language").ghost().label("Install local ZIPs…")
                         .disabled(settings.working).on_click(move |_, _, cx| {
                             let _ = view.update(cx, |review, cx| review.choose_language_pack(cx));
                         }),

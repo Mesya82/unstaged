@@ -15,6 +15,16 @@ pub(crate) fn remove(id: &str) -> Result<Catalog> {
     remove_from(&data_directory("language-packs")?, id)
 }
 
+pub(super) fn active_directory() -> Result<(PathBuf, bool)> {
+    let portable = std::env::current_exe()
+        .map_err(message)?
+        .with_file_name("language-packs");
+    if portable.try_exists().map_err(message)? {
+        return Ok((portable, true));
+    }
+    Ok((data_directory("language-packs")?, false))
+}
+
 pub(super) fn load_portable(executable: &Path) -> Result<Option<Catalog>> {
     let directory = executable.with_file_name("language-packs");
     match fs::read_dir(directory) {
@@ -27,9 +37,16 @@ pub(super) fn load_portable(executable: &Path) -> Result<Option<Catalog>> {
 }
 
 pub(super) fn load_from(directory: &Path) -> Result<Catalog> {
+    load_at(directory, false)
+}
+
+pub(super) fn load_at(directory: &Path, portable: bool) -> Result<Catalog> {
     match fs::read_dir(directory) {
-        Ok(entries) => read_catalog(entries, false),
-        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(Catalog::default()),
+        Ok(entries) => read_catalog(entries, portable),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(Catalog {
+            portable,
+            ..Catalog::default()
+        }),
         Err(error) => Err(message(error)),
     }
 }
@@ -60,6 +77,7 @@ pub(super) fn read_catalog(entries: fs::ReadDir, portable: bool) -> Result<Catal
                         .file_stem()
                         .is_some_and(|stem| stem == pack.manifest.id.as_str()) =>
             {
+                catalog.present_ids.insert(pack.manifest.id.clone());
                 match candidates.entry(pack.manifest.id.clone()) {
                     Entry::Vacant(slot) => {
                         slot.insert(Some(pack));
@@ -115,7 +133,7 @@ pub(super) fn read_catalog(entries: fs::ReadDir, portable: bool) -> Result<Catal
 pub(super) fn install_in(directory: &Path, paths: &[PathBuf]) -> Result<Catalog> {
     fs::create_dir_all(directory).map_err(message)?;
     let _lock = exclusive_lock(directory)?;
-    let mut catalog = load_from(directory)?;
+    let catalog = load_from(directory)?;
     let mut selected = BTreeMap::new();
     for path in paths {
         let (pack, staging) = stage_pack(directory, path).map_err(|error| {
@@ -131,6 +149,23 @@ pub(super) fn install_in(directory: &Path, paths: &[PathBuf]) -> Result<Catalog>
             return Err(format!("Choose one ZIP for {id}."));
         }
     }
+    commit_staged(directory, catalog, selected, true)
+}
+
+pub(super) fn commit_staged(
+    directory: &Path,
+    mut catalog: Catalog,
+    mut selected: BTreeMap<String, (Pack, NamedTempFile)>,
+    replace_existing: bool,
+) -> Result<Catalog> {
+    if !replace_existing
+        && let Some(id) = selected.keys().find(|id| catalog.present_ids.contains(*id))
+    {
+        return Err(format!(
+            "A ZIP for {id} is already in the language-packs folder."
+        ));
+    }
+    let portable = catalog.portable;
     let mut graph = catalog
         .packs
         .iter()
@@ -187,15 +222,20 @@ pub(super) fn install_in(directory: &Path, paths: &[PathBuf]) -> Result<Catalog>
         catalog.packs.push(pack);
     }
     for (destination, staging, name) in commits {
-        if let Err(error) = staging.persist(destination) {
-            let mut catalog = load_from(directory)?;
+        let result = if replace_existing {
+            staging.persist(destination)
+        } else {
+            staging.persist_noclobber(destination)
+        };
+        if let Err(error) = result {
+            let mut catalog = load_at(directory, portable)?;
             catalog
                 .problems
                 .push(format!("Could not install {name}. {error}"));
             return Ok(catalog);
         }
     }
-    load_from(directory)
+    load_at(directory, portable)
 }
 
 pub(super) fn stage_pack(directory: &Path, path: &Path) -> Result<(Pack, NamedTempFile)> {
