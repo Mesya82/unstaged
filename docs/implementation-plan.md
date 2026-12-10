@@ -36,7 +36,7 @@ GPUI_SHADERS_DIR=/path/to/gpui-pre-d3d11-0.3.16/shaders \
 
 ## 1. Deliver the Git review shell
 
-The preview accepts a folder through **Open folder** or as its first command-line argument. A repository supplied at launch starts scanning while the window initializes. On Windows, opening a `\\wsl.localhost\<distro>\…` or `\\wsl$\<distro>\…` folder starts a reusable helper in that distro for Git commands, file reads, and revision checks. Use **Refresh** to rescan the change list. When the displayed file changes, the preview keeps the current diff and shows **Changes available**.
+The preview accepts a folder through **Recent folders**, **Open folder**, or as its first command-line argument. A repository supplied at launch starts scanning while the window initializes. On Windows, opening a `\\wsl.localhost\<distro>\…` or `\\wsl$\<distro>\…` folder starts a reusable helper in that distro for Git commands, file reads, and revision checks. Use **Refresh** to rescan the change list. When the displayed file changes, the preview keeps the current diff and shows **Changes available**.
 
 The preview retains up to six recent prepared diffs with an estimated 24 MiB cache budget and prepares the next changed file in the background. Selecting another file supersedes the pending selection. The sidebar renders visible rows as you scroll.
 

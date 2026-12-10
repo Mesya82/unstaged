@@ -1,14 +1,10 @@
-use std::{
-    path::{Path, PathBuf},
-    sync::Arc,
-    time::Duration,
-};
+use std::{path::Path, sync::Arc, time::Duration};
 
 use gpui_kit::*;
 
 use crate::repository::{Change, OUTDATED, Repository, Result};
 
-use super::Review;
+use super::{Review, recent_folders};
 
 pub(super) type WorktreeScan = Result<(Repository, Vec<Change>)>;
 
@@ -28,6 +24,10 @@ impl Worktree {
 }
 
 impl Review {
+    pub(super) fn can_open_folder(&self) -> bool {
+        !self.worktree.is_scanning() && !self.recent.is_removing() && !self.notes.saving()
+    }
+
     pub(super) fn choose_folder(&mut self, cx: &mut Context<Self>) {
         let picker = cx.prompt_for_paths(PathPromptOptions {
             files: false,
@@ -38,7 +38,9 @@ impl Review {
         cx.spawn(async move |view, cx| match picker.await {
             Ok(Ok(Some(paths))) => {
                 if let Some(path) = paths.into_iter().next() {
-                    let _ = view.update(cx, |view, cx| view.open(path, cx));
+                    let _ = view.update(cx, |view, cx| {
+                        view.open_worktree(move || Repository::open(path), cx);
+                    });
                 }
             }
             Ok(Err(error)) => {
@@ -53,18 +55,23 @@ impl Review {
         .detach();
     }
 
-    fn open(&mut self, path: PathBuf, cx: &mut Context<Self>) {
-        if !self.reset_notes(cx) {
+    pub(super) fn open_worktree(
+        &mut self,
+        scan: impl FnOnce() -> WorktreeScan + Send + 'static,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.can_open_folder() || !self.reset_notes(cx) {
             return;
         }
         self.revoke_navigation();
         self.worktree.repo = None;
         self.diff.current = None;
         self.worktree.changes = Arc::default();
-        self.scan(Some(path), cx);
+        self.prepare_scan();
+        self.load_worktree(scan, None, true, cx);
     }
 
-    pub(super) fn scan(&mut self, path: Option<PathBuf>, cx: &mut Context<Self>) {
+    pub(super) fn refresh_worktree(&mut self, cx: &mut Context<Self>) {
         if self.notes.saving() {
             return;
         }
@@ -75,32 +82,46 @@ impl Review {
             .as_ref()
             .and_then(|current| self.worktree.changes.get(current.index))
             .map(|change| change.path.clone());
+        self.prepare_scan();
+        self.load_worktree(
+            move || repo.ok_or("Open a worktree first.")?.refresh(),
+            previous_path,
+            false,
+            cx,
+        );
+    }
+
+    fn prepare_scan(&mut self) {
         self.diff.cancel_file_load();
         self.worktree.message = None;
         self.navigation.clear_destination();
-        self.load_worktree(
-            move || {
-                if let Some(path) = path {
-                    Repository::open(path)
-                } else {
-                    repo.ok_or("Open a worktree first.")?.refresh()
-                }
-            },
-            previous_path,
-            cx,
-        );
     }
 
     pub(super) fn load_worktree(
         &mut self,
         scan: impl FnOnce() -> WorktreeScan + Send + 'static,
         previous_path: Option<String>,
+        remember: bool,
         cx: &mut Context<Self>,
     ) {
         self.worktree.scan = Some(cx.spawn(async move |view, cx| {
-            let result = cx.background_executor().spawn(async move { scan() }).await;
+            let (result, recent) = cx
+                .background_executor()
+                .spawn(async move {
+                    let result = scan();
+                    let recent = result
+                        .as_ref()
+                        .ok()
+                        .filter(|_| remember)
+                        .map(|(repo, _)| recent_folders::remember(repo.location()));
+                    (result, recent)
+                })
+                .await;
             let _ = view.update(cx, |view, cx| {
                 view.worktree.scan = None;
+                if let Some(recent) = recent {
+                    view.recent.apply(recent);
+                }
                 match result {
                     Ok((repo, changes)) => {
                         let selected = previous_path

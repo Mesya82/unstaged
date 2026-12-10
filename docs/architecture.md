@@ -10,6 +10,7 @@ The parent file names the capability and exposes its caller-facing operations. C
 | --- | --- |
 | [`main.rs`](../src/main.rs), [`app.rs`](../src/app.rs) | Binary entry point, argument handling, GPUI initialization, one `Review` entity per window |
 | [`app/worktree.rs`](../src/app/worktree.rs) | Open and refresh tasks, published repository and change list, change notification |
+| [`app/recent_folders.rs`](../src/app/recent_folders.rs), [`app/recent_folders/store.rs`](../src/app/recent_folders/store.rs) | Start screen and persisted worktree shortcuts |
 | [`app/diff.rs`](../src/app/diff.rs) | Selection, diff preparation, split/unified mode, prefetch and cache, GPUI diff snapshots |
 | [`app/navigation.rs`](../src/app/navigation.rs) | Approval scope, bounded server reuse, Ctrl-click, destination and Back |
 | [`app/view.rs`](../src/app/view.rs), [`app/changes_view.rs`](../src/app/changes_view.rs) | Window layout, toolbar, banners, resizable sidebar, virtualized flat and tree rows |
@@ -28,6 +29,7 @@ flowchart TD
     App --> Repo[repository]
     App --> Languages[languages]
     App --> Notes[review_notes]
+    App --> Data[app_data]
     Languages --> Repo
     Languages --> Data[app_data]
     Notes --> Data
@@ -47,6 +49,8 @@ flowchart TD
 | Comments | Draft loading and edits use a review generation scoped to the current worktree and scan. Captured ranges are checked against the source revision. Store revisions guard saves from concurrent writers. |
 
 Opening a CLI path can start a scan while GPUI initializes. Refresh reuses the worktree, restores the selected path when possible, and reconciles comments. The displayed-file watcher polls its revision every two seconds while the view is eligible. A change sets **Changes available** and keeps the visible diff until the user refreshes. The watcher ties its result to the diff entity it inspected.
+
+The start screen reads `recent-folders/folders.json` in local app data on a background worker. It keeps up to 20 resolved worktree locations using the Git root and optional WSL distro. A successful open records its location in the same worker that scanned the worktree. The store merges updates under a file lock and replaces the list atomically. Selecting a recent folder reuses the normal open flow with its saved location.
 
 On selection, `app/diff.rs` reuses a prepared diff or loads a bounded patch on a worker. It verifies the file revision around the read, checking the old name too for a rename. It parses the patch into GPUI Kit `DiffFile`s and asks the languages facade for the syntax name. `app/diff/hunks.rs` indexes the edit runs in the validated patch so the arrows can stop at file boundaries. The pending file selection carries the first or last hunk to reveal after opening. Publication checks the change-list identity and catalog generation. The cache keeps up to six prepared files within an estimated 24 MiB. Adjacent prefetch uses the same path and yields to explicit file selection.
 

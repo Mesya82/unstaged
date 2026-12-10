@@ -4,9 +4,17 @@ Status: MVP draft. Unstaged is a cross-platform desktop Git client with code nav
 
 The preview focuses on reviewing changes and handing feedback to coding agents. The longer-term workflow includes browsing history, creating and switching branches, staging and committing changes, and pushing to remotes. LSP support adds symbol navigation from the working-tree diff. [Git client roadmap](implementation-plan.md#git-client-roadmap)
 
+## Recent folders
+
+- Launching Unstaged without a folder argument opens **Recent folders** in the main window. **Open folder** remains available. On a first launch or after removing the last entry, show **No recent folders** next to that action.
+- Show up to 20 successfully opened Git worktrees, most recent first. Each row shows the folder name and path, with the distro name for WSL. Use the resolved worktree root so opening a subfolder or using either WSL share alias updates the same entry. Keep linked worktrees and the same Linux path in different distros as separate entries.
+- Click a row or press Enter on the focused row to open it in **Changes**, including when the worktree is clean. Show opening progress while Git runs. A folder passed on the command line opens directly. Both entry points and the folder picker update recency after a successful open.
+- Load the list from local app data off the UI thread. Git, folder availability checks, and WSL startup for an entry happen when the user opens it. The list persists across restarts and executable replacement.
+- Offer **Remove from recent** on every entry. This removes its saved shortcut. If a folder is unavailable or fails to open, stay on the start screen, show the reason, and let the user retry or choose another folder.
+
 ## Review workflow
 
-1. Open a Windows folder or select a WSL distro and Linux repository path. Open a linked Git worktree the same way. Show its root, branch or detached commit, and execution environment so the reviewer can identify the agent's worktree.
+1. Pick a recent folder, browse to a Windows folder, or select a WSL distro and Linux repository path. Open a linked Git worktree the same way. Show its root, branch or detached commit, and execution environment so the reviewer can identify the agent's worktree.
 2. Land in **Changes**, showing the current worktree against HEAD. Include the net effect of staged and unstaged edits and list non-ignored untracked files. Fast paths lead to the next file or hunk. **History** is available from the same window.
 3. Inspect changes in a read-only split diff. Switch to inline at narrow widths or by choice. See real old and new line numbers, intraline changes, syntax highlighting, collapsed unchanged context, and file status. Use keyboard shortcuts to move between files and hunks and search within the current diff.
    Use the hunk arrows to step through changes. At either edge of a diff, the first press shows a notice. Press the same arrow again to open the adjacent file at its nearest hunk. File order follows the sidebar view.

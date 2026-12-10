@@ -41,11 +41,11 @@ impl Render for Review {
             .border_b_1()
             .border_color(theme.border)
             .child(div().font_semibold().child("Unstaged"))
-            .child(
-                Button::new("open-folder")
-                    .label("Open folder")
-                    .disabled(self.worktree.is_scanning() || self.notes.saving())
-                    .on_click(cx.listener(|view, _, _, cx| view.choose_folder(cx))),
+            .children(
+                self.worktree
+                    .repo
+                    .is_some()
+                    .then(|| self.open_folder_button(cx)),
             )
             .children(self.worktree.repo.is_some().then(|| {
                 Button::new("refresh-changes")
@@ -55,7 +55,7 @@ impl Render for Review {
                         "Refresh"
                     })
                     .disabled(self.worktree.is_scanning() || self.notes.saving())
-                    .on_click(cx.listener(|view, _, _, cx| view.scan(None, cx)))
+                    .on_click(cx.listener(|view, _, _, cx| view.refresh_worktree(cx)))
             }))
             .children(self.worktree.repo.iter().map(|repo| {
                 div()
@@ -67,9 +67,11 @@ impl Render for Review {
                     .child(repo.label())
             }))
             .child(self.language_button(cx))
-            .child(self.review_button(cx));
+            .children(self.worktree.repo.is_some().then(|| self.review_button(cx)));
 
-        let diff = if let Some(source) = &self.navigation.source {
+        let diff = if self.worktree.repo.is_none() {
+            self.recent_folders_view(cx).into_any_element()
+        } else if let Some(source) = &self.navigation.source {
             let location = format!(
                 "{} · Line {}",
                 source.position.path(),
@@ -265,10 +267,8 @@ impl Render for Review {
                 "Loading diff…"
             } else if let Some(message) = &self.worktree.message {
                 message
-            } else if self.worktree.repo.is_some() {
-                "No uncommitted changes."
             } else {
-                "Open a Git worktree to review its changes."
+                "No uncommitted changes."
             };
             div()
                 .size_full()
