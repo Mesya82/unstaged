@@ -301,7 +301,7 @@ mod tests {
 
     fn fixture(variable: &str) -> Repository {
         let path = std::env::var_os(variable).expect("the fixture worktree path");
-        Repository::open(path.into()).unwrap().0
+        Repository::open(path.into(), None).unwrap().0
     }
 
     fn install_fixture_grammar(repo: &Repository) {
@@ -434,7 +434,7 @@ mod tests {
     #[ignore = "requires an environment-specific TypeScript server and review fixture"]
     fn resolves_fixture_import_with_a_real_language_server() {
         let path = std::env::var_os("UNSTAGED_TS_FIXTURE").expect("the fixture worktree path");
-        let (repo, _) = Repository::open(path.into()).unwrap();
+        let (repo, _) = Repository::open(path.into(), None).unwrap();
         let revision = repo
             .source_revision(Path::new("src/retry.ts"))
             .unwrap()

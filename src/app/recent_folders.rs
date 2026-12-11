@@ -51,6 +51,7 @@ impl Review {
             return;
         }
         self.worktree.message = None;
+        self.worktree.git_failure = None;
         self.recent.removing = true;
         self.read_recent_folders(move || store::remove(location), cx);
         cx.notify();
@@ -130,7 +131,10 @@ impl Review {
                             )
                             .on_click(cx.listener(move |view, _, _, cx| {
                                 let location = open.clone();
-                                view.open_worktree(move || Repository::open_at(location), cx);
+                                view.open_worktree(
+                                    move |action| Repository::open_at(location, Some(action)),
+                                    cx,
+                                );
                             })),
                     )
                     .child(
@@ -169,14 +173,27 @@ impl Review {
                             .child(div().text_xl().font_semibold().child("Recent folders"))
                             .child(self.open_folder_button(cx).primary()),
                     )
-                    .children(status.into_iter().chain(self.recent.error.as_deref()).map(
-                        |message| {
-                            div()
-                                .text_sm()
-                                .text_color(theme.muted_foreground)
-                                .child(message.to_owned())
-                        },
-                    ))
+                    .children(status.map(|message| {
+                        div()
+                            .flex()
+                            .flex_wrap()
+                            .items_center()
+                            .gap_x_2()
+                            .text_sm()
+                            .text_color(if self.worktree.git_failure.is_some() {
+                                theme.foreground
+                            } else {
+                                theme.muted_foreground
+                            })
+                            .child(div().max_w_full().child(message.to_owned()))
+                            .children(self.git_failure_link(cx))
+                    }))
+                    .children(self.recent.error.as_ref().map(|message| {
+                        div()
+                            .text_sm()
+                            .text_color(theme.muted_foreground)
+                            .child(message.clone())
+                    }))
                     .children(
                         (self.recent.entries.is_empty() && self.recent.task.is_none()).then(|| {
                             div()

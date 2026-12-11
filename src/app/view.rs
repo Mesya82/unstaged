@@ -66,6 +66,12 @@ impl Render for Review {
                     .text_color(theme.muted_foreground)
                     .child(repo.label())
             }))
+            .child(
+                Button::new("new-window")
+                    .ghost()
+                    .label("New window")
+                    .on_click(cx.listener(|view, _, _, cx| view.open_new_window(cx))),
+            )
             .child(self.language_button(cx))
             .children(self.worktree.repo.is_some().then(|| self.review_button(cx)));
 
@@ -98,7 +104,8 @@ impl Render for Review {
                                     cx.listener(|view, _, _, cx| view.back_from_definition(cx)),
                                 ),
                         )
-                        .child(div().min_w_0().truncate().child(location)),
+                        .child(div().flex_1().min_w_0().truncate().child(location))
+                        .children(self.git_failure_link(cx)),
                 )
                 .child(
                     div().min_h_0().flex_1().child(
@@ -237,15 +244,22 @@ impl Render for Review {
                 )
                 .children(hint.map(|hint| {
                     div()
+                        .flex()
+                        .flex_wrap()
+                        .items_center()
+                        .gap_x_2()
                         .px_3()
                         .py_1()
                         .text_sm()
-                        .text_color(if hunk_notice == Some(hint) {
-                            theme.foreground
-                        } else {
-                            theme.muted_foreground
-                        })
-                        .child(hint.to_owned())
+                        .text_color(
+                            if hunk_notice == Some(hint) || self.worktree.git_failure.is_some() {
+                                theme.foreground
+                            } else {
+                                theme.muted_foreground
+                            },
+                        )
+                        .child(div().max_w_full().child(hint.to_owned()))
+                        .children(self.git_failure_link(cx))
                 }))
                 .child(
                     div()
@@ -277,7 +291,14 @@ impl Render for Review {
                 .justify_center()
                 .px_6()
                 .text_color(theme.muted_foreground)
-                .child(message.to_owned())
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .items_center()
+                        .child(message.to_owned())
+                        .children(self.git_failure_link(cx)),
+                )
                 .into_any_element()
         };
 
@@ -333,5 +354,6 @@ impl Render for Review {
                             .then(|| self.review_panel(narrow_review, cx)),
                     ),
             )
+            .child(self.git_console_view(window, cx))
     }
 }

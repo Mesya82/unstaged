@@ -2,7 +2,7 @@ use std::{path::Path, sync::Arc, time::Duration};
 
 use gpui_kit::*;
 
-use crate::repository::{Change, OUTDATED, Repository, Result};
+use crate::repository::{Change, GitAction, OUTDATED, Repository, Result};
 
 use super::{Review, recent_folders};
 
@@ -15,6 +15,7 @@ pub(super) struct Worktree {
     scan: Option<Task<()>>,
     pub(super) stale: bool,
     pub(super) message: Option<String>,
+    pub(super) git_failure: Option<u64>,
 }
 
 impl Worktree {
@@ -39,14 +40,13 @@ impl Review {
             Ok(Ok(Some(paths))) => {
                 if let Some(path) = paths.into_iter().next() {
                     let _ = view.update(cx, |view, cx| {
-                        view.open_worktree(move || Repository::open(path), cx);
+                        view.open_worktree(move |action| Repository::open(path, Some(action)), cx);
                     });
                 }
             }
             Ok(Err(error)) => {
                 let _ = view.update(cx, |view, cx| {
-                    view.worktree.message =
-                        Some(format!("Could not open the folder picker. {error}"));
+                    view.show_error(format!("Could not open the folder picker. {error}"));
                     cx.notify();
                 });
             }
@@ -57,7 +57,7 @@ impl Review {
 
     pub(super) fn open_worktree(
         &mut self,
-        scan: impl FnOnce() -> WorktreeScan + Send + 'static,
+        scan: impl FnOnce(GitAction) -> WorktreeScan + Send + 'static,
         cx: &mut Context<Self>,
     ) {
         if !self.can_open_folder() || !self.reset_notes(cx) {
@@ -68,14 +68,18 @@ impl Review {
         self.diff.current = None;
         self.worktree.changes = Arc::default();
         self.prepare_scan();
-        self.load_worktree(scan, None, true, cx);
+        let action = self.git_console.history.action("Open folder", false);
+        let worker_action = action.clone();
+        self.load_worktree(move || scan(worker_action), action, None, true, cx);
     }
 
     pub(super) fn refresh_worktree(&mut self, cx: &mut Context<Self>) {
-        if self.notes.saving() {
+        if self.notes.saving() || self.worktree.is_scanning() {
             return;
         }
-        let repo = self.worktree.repo.clone();
+        let Some(repo) = self.worktree.repo.clone() else {
+            return;
+        };
         let previous_path = self
             .diff
             .current
@@ -83,29 +87,28 @@ impl Review {
             .and_then(|current| self.worktree.changes.get(current.index))
             .map(|change| change.path.clone());
         self.prepare_scan();
-        self.load_worktree(
-            move || repo.ok_or("Open a worktree first.")?.refresh(),
-            previous_path,
-            false,
-            cx,
-        );
+        let action = self.git_console.history.action("Refresh", false);
+        let repo = repo.with_git_action(action.clone());
+        self.load_worktree(move || repo.refresh(), action, previous_path, false, cx);
     }
 
     fn prepare_scan(&mut self) {
         self.diff.cancel_file_load();
         self.worktree.message = None;
+        self.worktree.git_failure = None;
         self.navigation.clear_destination();
     }
 
     pub(super) fn load_worktree(
         &mut self,
         scan: impl FnOnce() -> WorktreeScan + Send + 'static,
+        action: GitAction,
         previous_path: Option<String>,
         remember: bool,
         cx: &mut Context<Self>,
     ) {
         self.worktree.scan = Some(cx.spawn(async move |view, cx| {
-            let (result, recent) = cx
+            let (result, recent, failure) = cx
                 .background_executor()
                 .spawn(async move {
                     let result = scan();
@@ -114,7 +117,8 @@ impl Review {
                         .ok()
                         .filter(|_| remember)
                         .map(|(repo, _)| recent_folders::remember(repo.location()));
-                    (result, recent)
+                    let failure = result.is_err().then(|| action.failure_id()).flatten();
+                    (result, recent, failure)
                 })
                 .await;
             let _ = view.update(cx, |view, cx| {
@@ -142,7 +146,7 @@ impl Review {
                         view.select(selected, cx);
                         view.reload_notes(cx);
                     }
-                    Err(error) => view.show_error(error),
+                    Err(error) => view.show_git_error(error, failure),
                 }
                 cx.notify();
             });
@@ -151,6 +155,11 @@ impl Review {
     }
 
     pub(super) fn show_error(&mut self, error: String) {
+        self.show_git_error(error, None);
+    }
+
+    pub(super) fn show_git_error(&mut self, error: String, failure: Option<u64>) {
+        self.worktree.git_failure = failure;
         self.worktree.stale |= error == OUTDATED;
         if self.diff.current.is_some() {
             self.navigation.message = Some(error);

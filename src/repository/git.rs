@@ -1,10 +1,11 @@
+use super::console::{GitAttempt, GitOutcome, STDERR_LIMIT, stderr_excerpt};
 use super::{Change, ChangeKind, LineCounts, OUTPUT_LIMIT, Repository, Result};
 use std::collections::{HashMap, HashSet};
 use std::io::{self, Read as _};
 use std::process::Command;
 
 pub(super) const DIFF_OPTIONS: &[&str] = &["--no-ext-diff", "--no-textconv", "--no-color"];
-const GIT_OPTIONS: &[&str] = &[
+pub(super) const GIT_OPTIONS: &[&str] = &[
     "--no-optional-locks",
     "--no-pager",
     "--literal-pathspecs",
@@ -59,28 +60,31 @@ impl Repository {
         accepted_codes: &[i32],
         limit: usize,
     ) -> Result<Vec<u8>> {
-        let action = format!("run Git {}", args[0]);
+        let description = format!("run Git {}", args[0]);
+        let action = self.git_action.clone().unwrap_or_else(|| {
+            let label = if args[0] == "diff" {
+                "Read diff"
+            } else {
+                "Read baseline file"
+            };
+            self.git_history.action(label, true)
+        });
+        let arguments = [GIT_OPTIONS, args].concat();
         if let Some(wsl) = &self.wsl {
-            let blocks = (limit.div_ceil(1024) + 1).to_string();
-            let arguments = [[blocks.as_str()].as_slice(), GIT_OPTIONS, args].concat();
-            let reply = wsl.run(self, "git", &arguments)?;
-            if reply.stdout.len() > limit {
-                return Err("Command output exceeded the preview size limit.".into());
-            }
-            return reply.checked(&action, accepted_codes);
+            return wsl.run_git(self, &arguments, accepted_codes, limit, &action);
         }
 
+        let attempt = action.start(self, &arguments, false);
         let mut command = self.command("git");
         command
-            .args(GIT_OPTIONS)
-            .args(args)
+            .args(arguments)
             .env("GIT_TERMINAL_PROMPT", "0")
             .env("GIT_NO_LAZY_FETCH", "1")
             .env_remove("GIT_DIR")
             .env_remove("GIT_WORK_TREE")
             .env_remove("GIT_COMMON_DIR")
             .env_remove("GIT_INDEX_FILE");
-        capture(command, &action, accepted_codes, limit)
+        capture(command, &description, accepted_codes, limit, attempt)
     }
 }
 
@@ -89,16 +93,25 @@ fn capture(
     action: &str,
     accepted_codes: &[i32],
     limit: usize,
+    attempt: GitAttempt,
 ) -> Result<Vec<u8>> {
-    let mut child = command
-        .spawn()
-        .map_err(|error| format!("Could not {action}. {error}"))?;
+    let mut child = match command.spawn() {
+        Ok(child) => child,
+        Err(error) => {
+            let error = format!("Could not {action}. {error}");
+            attempt.finish(GitOutcome::Failed(error.clone()), 0, false, &[], false);
+            return Err(error);
+        }
+    };
     let stdout = child.stdout.take().expect("piped stdout");
     let mut stderr = child.stderr.take().expect("piped stderr");
-    let (bytes, read, status, error) = std::thread::scope(|scope| {
+    let (bytes, read, status, mut stderr) = std::thread::scope(|scope| {
         let stderr = scope.spawn(move || {
             let mut message = Vec::new();
-            let _ = stderr.by_ref().take(4096).read_to_end(&mut message);
+            let _ = stderr
+                .by_ref()
+                .take((STDERR_LIMIT + 1) as u64)
+                .read_to_end(&mut message);
             let _ = io::copy(&mut stderr, &mut io::sink());
             message
         });
@@ -109,19 +122,51 @@ fn capture(
         }
         (bytes, read, child.wait(), stderr.join().unwrap_or_default())
     });
-    if bytes.len() > limit {
-        return Err("Command output exceeded the preview size limit.".into());
+    let stderr_truncated = stderr.len() > STDERR_LIMIT;
+    stderr.truncate(STDERR_LIMIT);
+    let limited = bytes.len() > limit;
+    let exit_status = status.as_ref().ok().map(ToString::to_string);
+    let status = if limited {
+        Err("Command output exceeded the preview size limit.".into())
+    } else {
+        read.map_err(|error| format!("Could not read output. {error}"))
+            .and_then(|_| {
+                status.map_err(|error| format!("Could not wait for the command. {error}"))
+            })
+    };
+    match status {
+        Ok(status) => {
+            let code = status.code();
+            let expected = code.is_some_and(|code| accepted_codes.contains(&code));
+            attempt.finish(
+                GitOutcome::Exited { code, expected },
+                bytes.len(),
+                false,
+                &stderr,
+                stderr_truncated,
+            );
+            if expected {
+                Ok(bytes)
+            } else {
+                let error = stderr_excerpt(&stderr, stderr_truncated);
+                Err(format!("Could not {action}. {}", error.trim()))
+            }
+        }
+        Err(error) => {
+            let detail = exit_status.map_or_else(
+                || error.clone(),
+                |status| format!("{error} Process ended with {status}."),
+            );
+            attempt.finish(
+                GitOutcome::Failed(detail),
+                bytes.len(),
+                limited,
+                &stderr,
+                stderr_truncated,
+            );
+            Err(error)
+        }
     }
-    read.map_err(|error| format!("Could not read output. {error}"))?;
-    let status = status.map_err(|error| format!("Could not wait for the command. {error}"))?;
-    if status
-        .code()
-        .is_some_and(|code| accepted_codes.contains(&code))
-    {
-        return Ok(bytes);
-    }
-    let error = String::from_utf8_lossy(&error);
-    Err(format!("Could not {action}. {}", error.trim()))
 }
 
 type Status<'a> = (&'a str, &'a str, Vec<&'a str>, Vec<&'a str>);

@@ -1,27 +1,31 @@
 mod changes_view;
 mod comments;
 mod diff;
+mod git_console;
 mod language_settings;
 mod navigation;
 mod recent_folders;
 mod view;
 mod worktree;
 
-use std::{path::PathBuf, sync::mpsc};
+use std::{path::PathBuf, process::Command, sync::mpsc};
 
 use gpui_kit::*;
 
-use crate::repository::Repository;
+use crate::repository::{GitAction, GitHistory, Repository};
 
 use self::{
     changes_view::ChangesSidebar,
     comments::ReviewNotes,
     diff::DiffPane,
+    git_console::GitConsole,
     language_settings::LanguageSettings,
     navigation::Navigation,
     recent_folders::RecentFolders,
     worktree::{Worktree, WorktreeScan},
 };
+
+const APP_TITLE: &str = "Unstaged";
 
 #[derive(Default)]
 struct Review {
@@ -32,16 +36,23 @@ struct Review {
     sidebar: ChangesSidebar,
     languages: LanguageSettings,
     notes: ReviewNotes,
+    git_console: GitConsole,
 }
 
 impl Review {
-    fn new(startup: Option<mpsc::Receiver<WorktreeScan>>, cx: &mut Context<Self>) -> Self {
+    fn new(
+        history: GitHistory,
+        startup: Option<(mpsc::Receiver<WorktreeScan>, GitAction)>,
+        cx: &mut Context<Self>,
+    ) -> Self {
         let mut review = Self::default();
+        review.git_console.history = history;
         review.load_recent_folders(cx);
         review.load_languages(cx);
-        if let Some(startup) = startup {
+        if let Some((startup, action)) = startup {
             review.load_worktree(
                 move || startup.recv().map_err(|error| error.to_string())?,
+                action,
                 None,
                 true,
                 cx,
@@ -50,29 +61,144 @@ impl Review {
         Self::watch_displayed_file(cx);
         review
     }
+
+    fn open_new_window(&mut self, cx: &mut Context<Self>) {
+        cx.spawn(async |view, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async {
+                    let mut child = Command::new(std::env::current_exe()?).spawn()?;
+                    std::thread::spawn(move || {
+                        let _ = child.wait();
+                    });
+                    Ok::<(), std::io::Error>(())
+                })
+                .await;
+            if let Err(error) = result {
+                let _ = view.update(cx, |view, cx| {
+                    view.show_error(format!("Could not open a new window. {error}"));
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+    }
 }
 
 pub(crate) fn run(path: Option<PathBuf>) {
+    let history = GitHistory::default();
     let startup = path.map(|path| {
         let (sender, receiver) = mpsc::sync_channel(1);
+        let action = history.action("Open folder", false);
+        let worker_action = action.clone();
         std::thread::spawn(move || {
-            let _ = sender.send(Repository::open(path));
+            let _ = sender.send(Repository::open(path, Some(worker_action)));
         });
-        receiver
+        (receiver, action)
     });
     application().with_assets(assets::Assets).run(move |cx| {
         init(cx);
-        let options = WindowOptions {
-            window_bounds: Some(WindowBounds::Windowed(Bounds::centered(
-                None,
-                size(px(1120.), px(760.)),
-                cx,
-            ))),
-            ..Default::default()
-        };
-        open_window(options, cx, move |_, cx| {
-            cx.new(|cx| Review::new(startup, cx))
-        })
-        .detach_and_log_err(cx);
+        open_review_window(history, startup, cx).detach_and_log_err(cx);
     });
+}
+
+fn open_review_window(
+    history: GitHistory,
+    startup: Option<(mpsc::Receiver<WorktreeScan>, GitAction)>,
+    cx: &mut App,
+) -> Task<anyhow::Result<(AnyWindowHandle, Entity<Review>)>> {
+    let options = WindowOptions {
+        window_bounds: Some(WindowBounds::Windowed(Bounds::centered(
+            None,
+            size(px(1120.), px(760.)),
+            cx,
+        ))),
+        ..Default::default()
+    };
+    open_window(options, cx, move |window, cx| {
+        window.set_window_title(APP_TITLE);
+        let review = cx.new(|cx| Review::new(history, startup, cx));
+        let mut previous_directory = None;
+        window
+            .observe(&review, cx, move |review, window, cx| {
+                let directory = review
+                    .read(cx)
+                    .worktree
+                    .repo
+                    .as_ref()
+                    .map(|repo| &repo.directory);
+                if directory == previous_directory.as_ref() {
+                    return;
+                }
+                previous_directory = directory.cloned();
+                let title = directory.map_or_else(
+                    || APP_TITLE.to_owned(),
+                    |path| {
+                        let name = path
+                            .file_name()
+                            .unwrap_or(path.as_os_str())
+                            .to_string_lossy();
+                        format!("{name} - {APP_TITLE}")
+                    },
+                );
+                window.set_window_title(&title);
+            })
+            .detach();
+        review
+    })
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod tests {
+    use super::open_review_window;
+    use crate::repository::{GitHistory, Repository};
+    use gpui_kit::{AsyncApp, assets, init, platform};
+    use std::process::Command;
+
+    #[test]
+    fn window_title_follows_the_open_worktree() {
+        let fixture = tempfile::tempdir().unwrap();
+        let folder = fixture.path().join("Démo repo");
+        assert!(
+            Command::new("git")
+                .args(["init", "--quiet", "--template="])
+                .arg(&folder)
+                .status()
+                .unwrap()
+                .success()
+        );
+        let subfolder = folder.join("nested");
+        std::fs::create_dir(&subfolder).unwrap();
+        let (repo, _) = Repository::open(subfolder, None).unwrap();
+
+        platform::headless()
+            .with_assets(assets::Assets)
+            .run(move |cx| {
+                init(cx);
+                let opened = open_review_window(GitHistory::default(), None, cx);
+                cx.spawn(async move |cx| {
+                    let (window, review) = opened.await.unwrap();
+                    let title = |cx: &mut AsyncApp| {
+                        window
+                            .update(cx, |_, window, _| window.window_title())
+                            .unwrap()
+                    };
+                    assert_eq!(title(cx), "Unstaged");
+
+                    review.update(cx, |view, cx| {
+                        view.worktree.repo = Some(repo);
+                        cx.notify();
+                    });
+                    assert_eq!(title(cx), "Démo repo - Unstaged");
+
+                    review.update(cx, |view, cx| {
+                        view.worktree.repo = None;
+                        cx.notify();
+                    });
+                    assert_eq!(title(cx), "Unstaged");
+                    cx.update(|cx| cx.quit());
+                })
+                .detach();
+            });
+    }
 }

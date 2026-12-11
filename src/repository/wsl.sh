@@ -3,6 +3,7 @@ unset GIT_DIR GIT_WORK_TREE GIT_COMMON_DIR GIT_INDEX_FILE
 
 temp=$(mktemp -d /tmp/unstaged-XXXXXXXX) || exit 1
 trap 'rm -rf -- "$temp"' EXIT
+printf 'unstaged-wsl 1\n' || exit 1
 
 source_path() {
     [[ -e "$1" ]] || return 44
@@ -15,9 +16,17 @@ source_path() {
 }
 
 run_request() {
-    cd -P -- "$directory" || return 1
+    if ! cd -P -- "$directory"; then
+        helper_failed=1
+        return 1
+    fi
     case "$operation" in
         git)
+            if ! type -P git >/dev/null; then
+                printf 'Git is unavailable on the worktree host. Install Git or add it to PATH.\n' >&2
+                helper_failed=1
+                return 1
+            fi
             # Limit temporary files even if Git or a filter generates unexpectedly large output.
             (set +o posix; ulimit -f "${arguments[0]}" && timeout --kill-after=1s 30s git "${arguments[@]:1}" </dev/null)
             ;;
@@ -58,13 +67,20 @@ while IFS= read -r -d '' directory; do
         IFS= read -r -d '' argument || exit 1
         arguments+=("$argument")
     done
+    helper_failed=0
     run_request >"$temp/out" 2>"$temp/err"
     code=$?
+    # Keep helper failures distinct from every possible Git exit code.
+    if ((helper_failed)); then code=-1; fi
     sizes=$(stat -c '%s' -- "$temp/out" "$temp/err") || exit 1
     out_size=${sizes%%$'\n'*}
     err_size=${sizes##*$'\n'}
-    ((err_size <= 4096)) || err_size=4096
-    printf '%s %s %s\n' "$code" "$out_size" "$err_size" || exit 1
+    err_truncated=0
+    if ((err_size > 4096)); then
+        err_size=4096
+        err_truncated=1
+    fi
+    printf '%s %s %s %s\n' "$code" "$out_size" "$err_size" "$err_truncated" || exit 1
     if ((out_size > 0)); then cat -- "$temp/out" || exit 1; fi
     if ((err_size > 0)); then head -c "$err_size" -- "$temp/err" || exit 1; fi
 done

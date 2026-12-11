@@ -12,11 +12,13 @@ The parent file names the capability and exposes its caller-facing operations. C
 | [`app/worktree.rs`](../src/app/worktree.rs) | Open and refresh tasks, published repository and change list, change notification |
 | [`app/recent_folders.rs`](../src/app/recent_folders.rs), [`app/recent_folders/store.rs`](../src/app/recent_folders/store.rs) | Start screen and persisted worktree shortcuts |
 | [`app/diff.rs`](../src/app/diff.rs) | Selection, diff preparation, split/unified mode, prefetch and cache, GPUI diff snapshots |
+| [`app/git_console.rs`](../src/app/git_console.rs) | Console visibility, command grouping and selection, clipboard, and failure links |
 | [`app/navigation.rs`](../src/app/navigation.rs) | Approval scope, bounded server reuse, Ctrl-click, destination and Back |
 | [`app/view.rs`](../src/app/view.rs), [`app/changes_view.rs`](../src/app/changes_view.rs) | Window layout, toolbar, banners, resizable sidebar, virtualized flat and tree rows |
 | [`app/language_settings.rs`](../src/app/language_settings.rs) | Languages dialog, pack actions, catalog activation and displayed diff rehighlighting |
 | [`app/comments.rs`](../src/app/comments.rs), [`app/comments/`](../src/app/comments) | Draft actions and state, source resolution for anchors, editor and review-panel views |
 | [`repository.rs`](../src/repository.rs), [`repository/`](../src/repository) | `Repository`, `Change`, `FileRevision`, Git invocations and parsing, file reads, host routing and WSL transport |
+| [`repository/console.rs`](../src/repository/console.rs) | Action identities, bounded per-window command history, diagnostic redaction, and transcript formatting |
 | [`languages.rs`](../src/languages.rs), [`languages/`](../src/languages) | Catalog API, syntax selection, project detection, profiles and archives, Wasm and LSP runtimes |
 | [`review_notes.rs`](../src/review_notes.rs), [`review_notes/`](../src/review_notes) | `Draft`, `Note`, `Anchor`, source matching, versioned storage, Markdown serialization |
 | [`app_data.rs`](../src/app_data.rs) | Platform-specific app-data root for both reviews and managed language packs |
@@ -62,7 +64,9 @@ On selection, `app/diff.rs` reuses a prepared diff or loads a bounded patch on a
 
 `repository/host.rs` recognizes `\\wsl.localhost\<distro>\…` and `\\wsl$\<distro>\…` as picker aliases for Linux roots. The worktree identity includes the distro. Keep path containment, case, and file URI rules in the worktree's namespace. Local processes use the native current directory. For WSL, Git and source reads use `repository/wsl.rs` and the embedded `wsl.sh`, while language servers use a stdio process launched through `wsl.exe` in the same distro.
 
-The WSL bridge keeps one shared connection per repository. Requests contain NUL-delimited directory, operation, argument count, and arguments. Responses carry exit status and bounded stdout/stderr lengths, followed by those bytes. Both sides must agree on framing. The transport handles deadlines and process cleanup, and the helper cleans its scratch directory when its input closes. Keep this boundary private to `repository`.
+The WSL bridge keeps one shared connection per repository. The embedded helper writes a versioned startup marker before reading requests. The transport checks for that marker within a bounded amount of launcher output and redacts startup diagnostics on failure. Requests contain NUL-delimited directory, operation, argument count, and arguments. Responses carry exit status and bounded stdout/stderr lengths, followed by those bytes. Both sides must agree on framing. The transport handles deadlines and process cleanup, and the helper cleans its scratch directory when its input closes. Keep this boundary private to `repository`.
+
+The window creates a Git action for open, refresh, explicit diff loads, and diff prefetch. Native Git and the WSL transport record each attempt under that action, including a separate entry if the WSL helper retries. The bridge response also reports whether stderr was capped. The console retains summaries and redacted stderr while parsers consume raw stdout. The panel reads the session history only while open.
 
 ## Language packs, syntax, and navigation
 
