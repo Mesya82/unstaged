@@ -1,6 +1,6 @@
 # Unstaged architecture
 
-Unstaged is a desktop Git client with code navigation in diffs. The preview keeps Git review read-only. One Rust package builds one GPUI desktop executable. The portable Windows distribution supports native worktrees and Linux worktrees inside WSL. Syntax packs are optional ZIPs, and language servers run in the selected worktree's environment. [Functional specification](functional-spec.md) · [Desktop stack decision](adr-001-desktop-git-wsl-lsp.md) · [Architecture decision](adr-002-application-architecture.md)
+Unstaged is a desktop Git client with code navigation in diffs. Reviewing changes is read-only. The branch picker starts explicit Git writes. One Rust package builds one GPUI desktop executable. The portable Windows distribution supports native worktrees and Linux worktrees inside WSL. Syntax packs are optional ZIPs, and language servers run in the selected worktree's environment. [Functional specification](functional-spec.md) · [Desktop stack decision](adr-001-desktop-git-wsl-lsp.md) · [Architecture decision](adr-002-application-architecture.md)
 
 ## Source map
 
@@ -10,6 +10,7 @@ The parent file names the capability and exposes its caller-facing operations. C
 | --- | --- |
 | [`main.rs`](../src/main.rs), [`app.rs`](../src/app.rs) | Binary entry point, argument handling, GPUI initialization, one `Review` entity per window |
 | [`app/worktree.rs`](../src/app/worktree.rs) | Open and refresh tasks, published repository and change list, change notification |
+| [`app/branches.rs`](../src/app/branches.rs), [`repository/branches.rs`](../src/repository/branches.rs) | Branch picker and confirmation, Git ref and worktree lookup, guarded branch writes |
 | [`app/recent_folders.rs`](../src/app/recent_folders.rs), [`app/recent_folders/store.rs`](../src/app/recent_folders/store.rs) | Start screen and persisted worktree shortcuts |
 | [`app/diff.rs`](../src/app/diff.rs) | Selection, diff preparation, split/unified mode, prefetch and cache, GPUI diff snapshots |
 | [`app/git_console.rs`](../src/app/git_console.rs) | Console visibility, command grouping and selection, clipboard, and failure links |
@@ -67,6 +68,8 @@ On selection, `app/diff.rs` reuses a prepared diff or loads a bounded patch on a
 The WSL bridge keeps one shared connection per repository. The embedded helper writes a versioned startup marker before reading requests. The transport checks for that marker within a bounded amount of launcher output and redacts startup diagnostics on failure. Requests contain NUL-delimited directory, operation, argument count, and arguments. Responses carry exit status and bounded stdout/stderr lengths, followed by those bytes. Both sides must agree on framing. The transport handles deadlines and process cleanup, and the helper cleans its scratch directory when its input closes. Keep this boundary private to `repository`.
 
 The window creates a Git action for open, refresh, explicit diff loads, and diff prefetch. Native Git and the WSL transport record each attempt under that action, including a separate entry if the WSL helper retries. The bridge response also reports whether stderr was capped. The console retains summaries and redacted stderr while parsers consume raw stdout. The panel reads the session history only while open.
+
+Branch writes run on the repository host under a per-user lock keyed by the common Git directory and distro. Git checks the current index and worktree during a switch. WSL reads have deadlines. Writes wait for Git to finish, including when output reaches its cap. If the WSL bridge loses a write reply, it waits for the helper to exit and treats the result as uncertain. The app rescans Changes after success or failure, then reconciles the existing per-worktree review draft. Branch-picker failures link to the corresponding Git Console action.
 
 ## Language packs, syntax, and navigation
 

@@ -32,7 +32,7 @@ The preview focuses on reviewing changes and handing feedback to coding agents. 
 | File history | Open the selected path's history from Changes or History. Follow renames where Git identifies them for that path. Open a historical diff without switching branches. |
 | Special entries | Show add, modify, delete, rename, mode change, conflict, symlink, and submodule metadata. Show a clear summary for binary, oversized, or unavailable content. A conflict is labeled as such even when some text is viewable. |
 
-Use the current Git worktree as the review boundary. Pre-existing edits appear alongside agent edits. The app preserves the worktree, index, and refs, and keeps review comments in local app data. Editing, staging, pushing, merge resolution, arbitrary branch comparisons, and agent orchestration are outside this release.
+Use the current Git worktree as the review boundary. Pre-existing edits appear alongside agent edits. Reviewing changes preserves the worktree, index, and refs and keeps review comments in local app data. The branch label opens one searchable picker for local and fetched remote branches. Editing, staging, pushing, merge resolution, arbitrary branch comparisons, and agent orchestration are outside this release. [Branch picker behavior](git-workflows.md#1-local-branches)
 
 ## Git Console
 

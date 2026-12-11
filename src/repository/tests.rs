@@ -7,6 +7,360 @@ use std::path::Path;
 use std::process::Command;
 use std::time::{SystemTime, UNIX_EPOCH};
 
+fn branch_fixture_git(root: &Path, args: &[&str]) -> String {
+    let output = Command::new("git")
+        .arg("-C")
+        .arg(root)
+        .args(args)
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "Git {args:?}: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    String::from_utf8(output.stdout).unwrap().trim().to_owned()
+}
+
+#[test]
+fn branch_writes_preserve_local_edits_and_use_git_deletion_checks() {
+    let fixture = tempfile::tempdir().unwrap();
+    let root = fixture.path().join("main");
+    let linked = fixture.path().join("agent worktree");
+    let remote = fixture.path().join("local remote.git");
+    let git = |args: &[&str]| branch_fixture_git(&root, args);
+    fs::create_dir(&root).unwrap();
+    git(&["init", "--initial-branch=main", "--template="]);
+    git(&["config", "user.name", "Unstaged Test"]);
+    git(&["config", "user.email", "fixture@example.invalid"]);
+    git(&["config", "commit.gpgSign", "false"]);
+    git(&["config", "core.autocrlf", "false"]);
+
+    let history = GitHistory::default();
+    let (repo, _) = Repository::open(root.clone(), None).unwrap();
+    let locks = fixture.path().join("branch locks");
+    let list = || {
+        repo.branches(history.action("List branches", false))
+            .unwrap()
+    };
+    let run = |snapshot: &BranchCatalog, operation: BranchOperation| {
+        repo.with_git_action(history.action(operation.label(), false))
+            .change_branch_with_lock_directory(snapshot, operation, &locks)
+    };
+    let unborn = list();
+    assert_eq!(unborn.head.label(), "main · Unborn");
+    assert!(unborn.locals.is_empty());
+    fs::write(root.join(".gitignore"), "protected.bin\n").unwrap();
+    fs::write(root.join("carried.txt"), "base\n").unwrap();
+    fs::write(root.join("changed.txt"), "base\n").unwrap();
+    fs::write(root.join("# branch.head wrong"), "rename candidate\n").unwrap();
+    git(&["add", "--", "."]);
+    git(&["commit", "-m", "baseline"]);
+    git(&["clone", "--bare", ".", remote.to_str().unwrap()]);
+    git(&["remote", "add", "origin", remote.to_str().unwrap()]);
+    git(&["fetch", "origin"]);
+    git(&[
+        "symbolic-ref",
+        "refs/remotes/origin/HEAD",
+        "refs/remotes/origin/main",
+    ]);
+    git(&["remote", "add", "team/fork", remote.to_str().unwrap()]);
+    git(&["fetch", "team/fork"]);
+    git(&["switch", "-c", "target"]);
+    fs::write(root.join("protected.bin"), b"tracked on target\n").unwrap();
+    fs::write(root.join("untracked.txt"), "tracked on target\n").unwrap();
+    fs::write(root.join("changed.txt"), "target\n").unwrap();
+    git(&[
+        "add",
+        "-f",
+        "--",
+        "protected.bin",
+        "untracked.txt",
+        "changed.txt",
+    ]);
+    git(&["commit", "-m", "target"]);
+    git(&["branch", "--", "origin/main"]);
+    git(&["switch", "main"]);
+    git(&[
+        "worktree",
+        "add",
+        "-b",
+        "agent",
+        linked.to_str().unwrap(),
+        "main",
+    ]);
+
+    let snapshot = list();
+    assert_eq!(
+        snapshot
+            .remotes
+            .iter()
+            .map(|branch| (branch.label(), branch.local_name.as_str()))
+            .collect::<Vec<_>>(),
+        [("origin/main", "main"), ("team/fork/main", "main")]
+    );
+    let starts = snapshot.starting_refs().collect::<Vec<_>>();
+    assert!(starts.contains(&"refs/heads/origin/main"));
+    assert!(starts.contains(&"refs/remotes/origin/main"));
+    assert!(!starts.contains(&"refs/remotes/origin/HEAD"));
+    let alias = run(
+        &snapshot,
+        BranchOperation::Create {
+            name: "alias-start".into(),
+            start: "refs/remotes/origin/HEAD".into(),
+            switch: false,
+        },
+    )
+    .unwrap_err();
+    assert!(alias.contains("starting ref"), "{alias}");
+    let find = |name| {
+        snapshot
+            .locals
+            .iter()
+            .find(|branch| branch.name == name)
+            .unwrap()
+            .clone()
+    };
+    let agent = find("agent");
+    assert_eq!(agent.other_worktrees.len(), 1);
+    assert_eq!(
+        agent.other_worktrees[0].directory.canonicalize().unwrap(),
+        linked.canonicalize().unwrap()
+    );
+    let (linked_repo, _) = Repository::open_at(agent.other_worktrees[0].clone(), None).unwrap();
+    assert_eq!(linked_repo.head.label(), "agent");
+    let occupied = run(&snapshot, BranchOperation::Switch(agent.clone())).unwrap_err();
+    assert!(occupied.contains("worktree"), "{occupied}");
+    let occupied = run(&snapshot, BranchOperation::Delete(agent)).unwrap_err();
+    assert!(occupied.contains("worktree"), "{occupied}");
+    let target = find("target");
+    let unmerged = run(&snapshot, BranchOperation::Delete(target.clone())).unwrap_err();
+    assert!(unmerged.contains("not fully merged"), "{unmerged}");
+
+    fs::write(root.join("carried.txt"), "staged edit\n").unwrap();
+    git(&["add", "--", "carried.txt"]);
+    fs::write(root.join("carried.txt"), "working edit\n").unwrap();
+    for path in ["changed.txt", "untracked.txt", "protected.bin"] {
+        fs::write(root.join(path), "local edit\n").unwrap();
+        let error = run(&snapshot, BranchOperation::Switch(target.clone())).unwrap_err();
+        assert!(
+            error.contains("would be overwritten") && error.contains(path),
+            "{error}"
+        );
+        assert_eq!(git(&["branch", "--show-current"]), "main");
+        assert_eq!(fs::read_to_string(root.join(path)).unwrap(), "local edit\n");
+        assert_eq!(git(&["show", ":carried.txt"]), "staged edit");
+        if path == "changed.txt" {
+            fs::write(root.join(path), "base\n").unwrap();
+        } else {
+            fs::remove_file(root.join(path)).unwrap();
+        }
+    }
+
+    run(
+        &snapshot,
+        BranchOperation::Create {
+            name: "saved".into(),
+            start: "refs/heads/target".into(),
+            switch: false,
+        },
+    )
+    .unwrap();
+    assert_eq!(git(&["rev-parse", "saved"]), target.tip);
+    assert_eq!(git(&["branch", "--show-current"]), "main");
+    let refused = run(
+        &snapshot,
+        BranchOperation::Create {
+            name: "saved".into(),
+            start: "HEAD".into(),
+            switch: false,
+        },
+    )
+    .unwrap_err();
+    assert!(refused.contains("already exists"), "{refused}");
+    run(
+        &snapshot,
+        BranchOperation::Create {
+            name: "tracking".into(),
+            start: "refs/remotes/origin/main".into(),
+            switch: true,
+        },
+    )
+    .unwrap();
+    let tracking = list();
+    assert_eq!(tracking.head.label(), "tracking");
+    assert_eq!(
+        tracking
+            .locals
+            .iter()
+            .find(|branch| branch.name == "tracking")
+            .unwrap()
+            .upstream
+            .as_deref(),
+        Some("refs/remotes/origin/main")
+    );
+
+    let stale = run(&snapshot, BranchOperation::Switch(target.clone())).unwrap_err();
+    assert!(stale.contains("HEAD changed"), "{stale}");
+    run(&tracking, BranchOperation::Switch(target)).unwrap();
+    let (refreshed, changes) = repo.refresh().unwrap();
+    assert_eq!(refreshed.head.label(), "target");
+    assert_eq!(
+        changes
+            .iter()
+            .map(|change| change.path.as_str())
+            .collect::<Vec<_>>(),
+        ["carried.txt"]
+    );
+    assert_eq!(git(&["show", ":carried.txt"]), "staged edit");
+    assert_eq!(
+        fs::read_to_string(root.join("carried.txt")).unwrap(),
+        "working edit\n"
+    );
+
+    let snapshot = list();
+    let saved = snapshot
+        .locals
+        .iter()
+        .find(|branch| branch.name == "saved")
+        .unwrap()
+        .clone();
+    run(&snapshot, BranchOperation::Delete(saved)).unwrap();
+    assert!(list().locals.iter().all(|branch| branch.name != "saved"));
+
+    git(&["config", "status.renames", "true"]);
+    git(&["mv", "--", "# branch.head wrong", "renamed"]);
+    let status = git(&["status", "--porcelain=v2", "-z", "--branch"]);
+    assert!(status.contains("\0# branch.head wrong\0"));
+    assert_eq!(list().head.label(), "target");
+
+    git(&["branch", "--", "(detached)"]);
+    git(&["switch", "--detach"]);
+    let detached = list();
+    assert!(detached.head.label().starts_with("Detached HEAD · "));
+    assert!(
+        !detached
+            .locals
+            .iter()
+            .any(|branch| detached.head.is_current(branch))
+    );
+    let named = detached
+        .locals
+        .iter()
+        .find(|branch| branch.name == "(detached)")
+        .unwrap();
+    run(&detached, BranchOperation::Switch(named.clone())).unwrap();
+    let attached = list();
+    assert_eq!(attached.head.label(), "(detached)");
+    assert!(attached.head.is_current(named));
+    assert_eq!(repo.refresh().unwrap().0.head.label(), "(detached)");
+}
+
+#[test]
+fn capped_write_output_preserves_git_exit_status() {
+    let fixture = tempfile::tempdir().unwrap();
+    let git = |args: &[&str]| branch_fixture_git(fixture.path(), args);
+    git(&["init", "--initial-branch=main", "--template="]);
+    git(&[
+        "-c",
+        "user.name=Unstaged Test",
+        "-c",
+        "user.email=fixture@example.invalid",
+        "-c",
+        "commit.gpgSign=false",
+        "commit",
+        "--allow-empty",
+        "-m",
+        "Baseline",
+    ]);
+    let (repo, _) = Repository::open(fixture.path().to_owned(), None).unwrap();
+    for (name, bridged) in [("native", false), ("bridged", true)] {
+        if bridged && !cfg!(unix) {
+            continue;
+        }
+        let history = GitHistory::default();
+        let mut repo = repo.with_git_action(history.action("Test capped output", false));
+        if bridged {
+            repo.wsl = Some(Arc::new(wsl::Transport::default()));
+        }
+
+        let count = OUTPUT_LIMIT + 4096;
+        let success = format!("alias.noisy=!git branch -- {name} && printf '%0{count}d' 0");
+        repo.write_git(&["-c", &success, "noisy"]).unwrap();
+        git(&["show-ref", "--verify", &format!("refs/heads/{name}")]);
+        let failure =
+            format!("alias.noisy=!printf '%0{count}d' 0; echo 'Git write refused' >&2; exit 124");
+        let error = repo.write_git(&["-c", &failure, "noisy"]).unwrap_err();
+        assert!(error.contains("Git write refused"), "{error}");
+
+        let entries = history.entries();
+        assert_eq!(entries.len(), 2);
+        assert_eq!(entries[0].status(), "Exit 0");
+        assert_eq!(entries[1].status(), "Exit 124");
+        assert!(entries[1].failed());
+        assert!(
+            entries
+                .iter()
+                .all(|entry| entry.transcript().contains("stdout limit exceeded"))
+        );
+
+        let read = format!("alias.noisy=!printf '%0{count}d' 0");
+        let error = repo.run(&["-c", &read, "noisy"], &[0]).unwrap_err();
+        assert!(error.contains("output exceeded"), "{error}");
+    }
+}
+
+#[cfg(unix)]
+#[test]
+#[ignore = "exercises a real checkout past both former write deadlines"]
+fn slow_checkout_finishes_through_wsl_bridge() {
+    let fixture = tempfile::tempdir().unwrap();
+    let root = fixture.path();
+    let git = |args: &[&str]| branch_fixture_git(root, args);
+    git(&["init", "--initial-branch=main", "--template="]);
+    git(&["config", "user.name", "Unstaged Test"]);
+    git(&["config", "user.email", "fixture@example.invalid"]);
+    git(&["config", "commit.gpgSign", "false"]);
+    git(&["commit", "--allow-empty", "-m", "Baseline"]);
+    git(&["switch", "-c", "target"]);
+    fs::write(root.join(".gitattributes"), "z-slow.txt filter=slow\n").unwrap();
+    fs::write(root.join("a-first.txt"), "first\n").unwrap();
+    fs::write(root.join("z-slow.txt"), "slow\n").unwrap();
+    git(&["add", "--", "."]);
+    git(&["commit", "-m", "Files to check out"]);
+    git(&["switch", "main"]);
+    git(&["config", "filter.slow.smudge", "sleep 42; cat"]);
+    git(&["config", "filter.slow.required", "true"]);
+
+    let (mut repo, _) = Repository::open(root.to_owned(), None).unwrap();
+    repo.wsl = Some(Arc::new(wsl::Transport::default()));
+    let action = repo.git_history.action("Test slow switch", false);
+    let catalog = repo.branches(action.clone()).unwrap();
+    let target = catalog
+        .locals
+        .iter()
+        .find(|branch| branch.name == "target")
+        .unwrap()
+        .clone();
+    let started = std::time::Instant::now();
+    repo.with_git_action(action)
+        .change_branch_with_lock_directory(
+            &catalog,
+            BranchOperation::Switch(target),
+            &root.join("locks"),
+        )
+        .unwrap();
+    assert!(started.elapsed() > std::time::Duration::from_secs(40));
+    assert_eq!(git(&["branch", "--show-current"]), "target");
+    for (file, contents) in [("a-first.txt", "first"), ("z-slow.txt", "slow")] {
+        assert_eq!(git(&["show", &format!(":{file}")]), contents);
+        assert_eq!(
+            fs::read_to_string(root.join(file)).unwrap().trim_end(),
+            contents
+        );
+    }
+}
+
 #[test]
 fn opens_real_worktree_and_reads_diffs_without_changing_the_index() {
     let timestamp = SystemTime::now()
@@ -163,7 +517,7 @@ fn opens_real_worktree_and_reads_diffs_without_changing_the_index() {
     let nested = root.join("subdirectory");
     fs::create_dir(&nested).unwrap();
     let (repo, changes) = Repository::open(nested, None).unwrap();
-    assert_eq!(repo.branch, "main");
+    assert_eq!(repo.head.label(), "main");
     assert!(changes.iter().any(|change| change.path == "tracked.txt"));
     let tracked = Path::new("tracked.txt");
     let revision = repo.file_revision(tracked).unwrap().unwrap();
@@ -184,7 +538,7 @@ fn assert_review(
 ) {
     let index = fs::read(root.join(".git/index")).unwrap();
     let (repo, changes) = Repository::open(root.clone(), None).unwrap();
-    assert_eq!(repo.branch, "main");
+    assert_eq!(repo.head.label(), "main");
     assert_eq!(changes.len(), 2);
     let baseline = repo.read_baseline_source(Path::new(tracked)).unwrap();
     assert!(!baseline.lines().any(|line| line == &tracked_line[1..]));

@@ -60,6 +60,20 @@ impl Repository {
         accepted_codes: &[i32],
         limit: usize,
     ) -> Result<Vec<u8>> {
+        self.execute_git(args, accepted_codes, limit, false)
+    }
+
+    pub(super) fn write_git(&self, args: &[&str]) -> Result<()> {
+        self.execute_git(args, &[0], OUTPUT_LIMIT, true).map(|_| ())
+    }
+
+    fn execute_git(
+        &self,
+        args: &[&str],
+        accepted_codes: &[i32],
+        limit: usize,
+        write: bool,
+    ) -> Result<Vec<u8>> {
         let description = format!("run Git {}", args[0]);
         let action = self.git_action.clone().unwrap_or_else(|| {
             let label = if args[0] == "diff" {
@@ -71,7 +85,8 @@ impl Repository {
         });
         let arguments = [GIT_OPTIONS, args].concat();
         if let Some(wsl) = &self.wsl {
-            return wsl.run_git(self, &arguments, accepted_codes, limit, &action);
+            let operation = if write { "git_write" } else { "git" };
+            return wsl.run_git(self, operation, &arguments, accepted_codes, limit, &action);
         }
 
         let attempt = action.start(self, &arguments, false);
@@ -84,7 +99,7 @@ impl Repository {
             .env_remove("GIT_WORK_TREE")
             .env_remove("GIT_COMMON_DIR")
             .env_remove("GIT_INDEX_FILE");
-        capture(command, &description, accepted_codes, limit, attempt)
+        capture(command, &description, accepted_codes, limit, write, attempt)
     }
 }
 
@@ -93,6 +108,7 @@ fn capture(
     action: &str,
     accepted_codes: &[i32],
     limit: usize,
+    write: bool,
     attempt: GitAttempt,
 ) -> Result<Vec<u8>> {
     let mut child = match command.spawn() {
@@ -103,9 +119,9 @@ fn capture(
             return Err(error);
         }
     };
-    let stdout = child.stdout.take().expect("piped stdout");
+    let mut stdout = child.stdout.take().expect("piped stdout");
     let mut stderr = child.stderr.take().expect("piped stderr");
-    let (bytes, read, status, mut stderr) = std::thread::scope(|scope| {
+    let (mut bytes, read, status, mut stderr) = std::thread::scope(|scope| {
         let stderr = scope.spawn(move || {
             let mut message = Vec::new();
             let _ = stderr
@@ -116,17 +132,27 @@ fn capture(
             message
         });
         let mut bytes = Vec::new();
-        let read = stdout.take((limit + 1) as u64).read_to_end(&mut bytes);
-        if read.is_err() || bytes.len() > limit {
+        let read = stdout
+            .by_ref()
+            .take((limit + 1) as u64)
+            .read_to_end(&mut bytes);
+        if write {
+            // Let Git finish a mutation even when its diagnostic output reaches the cap.
+            let _ = io::copy(&mut stdout, &mut io::sink());
+        } else if read.is_err() || bytes.len() > limit {
             let _ = child.kill();
         }
+        drop(stdout);
         (bytes, read, child.wait(), stderr.join().unwrap_or_default())
     });
     let stderr_truncated = stderr.len() > STDERR_LIMIT;
     stderr.truncate(STDERR_LIMIT);
     let limited = bytes.len() > limit;
+    if write {
+        bytes.truncate(limit);
+    }
     let exit_status = status.as_ref().ok().map(ToString::to_string);
-    let status = if limited {
+    let status = if limited && !write {
         Err("Command output exceeded the preview size limit.".into())
     } else {
         read.map_err(|error| format!("Could not read output. {error}"))
@@ -141,7 +167,7 @@ fn capture(
             attempt.finish(
                 GitOutcome::Exited { code, expected },
                 bytes.len(),
-                false,
+                limited,
                 &stderr,
                 stderr_truncated,
             );
@@ -181,11 +207,7 @@ pub(super) fn status(output: &[u8]) -> Result<Status<'_>> {
         if let Some(value) = row.strip_prefix("# branch.oid ") {
             head = Some(value);
         } else if let Some(value) = row.strip_prefix("# branch.head ") {
-            branch = Some(if value == "(detached)" {
-                "Detached HEAD"
-            } else {
-                value
-            });
+            branch = Some(value);
         } else if let Some(path) = row.strip_prefix("? ") {
             untracked.push(path);
         } else if row.starts_with("u ") {

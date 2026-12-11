@@ -1,12 +1,14 @@
 use gpui_kit::{
     base::{Disableable as _, StyledExt as _},
     component::{
-        IconName,
+        IconName, Sizable as _,
         button::{Button, ButtonVariants as _},
         diff::{Diff, DiffDecoration, DiffLinePosition, DiffLineRange, DiffMode, DiffSide},
         h_resizable, resizable_panel,
         theme::ActiveTheme as _,
+        tooltip::Tooltip,
     },
+    prelude::FluentBuilder as _,
     *,
 };
 
@@ -28,27 +30,28 @@ impl Render for Review {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme();
         let window_width = window.viewport_size().width;
+        let compact_header = window_width < px(760.);
         let narrow_review = window_width < px(1000.);
         let compact_toolbar =
             narrow_review || (self.show_review_panel() && window_width < px(1240.));
         let header = div()
             .flex()
             .items_center()
-            .gap_4()
-            .h(px(48.))
+            .gap_3()
+            .h(px(44.))
             .flex_shrink_0()
-            .px_4()
+            .px_3()
+            .when(compact_header, |header| header.gap_2().px_2())
             .border_b_1()
             .border_color(theme.border)
             .child(div().font_semibold().child("Unstaged"))
-            .children(
-                self.worktree
-                    .repo
-                    .is_some()
-                    .then(|| self.open_folder_button(cx)),
-            )
+            .children(self.worktree.repo.is_some().then(|| {
+                self.open_folder_button(cx)
+                    .when(compact_header, |button| button.small())
+            }))
             .children(self.worktree.repo.is_some().then(|| {
                 Button::new("refresh-changes")
+                    .when(compact_header, |button| button.small())
                     .label(if self.worktree.stale {
                         "Changes available · Refresh"
                     } else {
@@ -58,22 +61,32 @@ impl Render for Review {
                     .on_click(cx.listener(|view, _, _, cx| view.refresh_worktree(cx)))
             }))
             .children(self.worktree.repo.iter().map(|repo| {
+                let label = repo.label();
                 div()
+                    .id("worktree-environment")
                     .flex_1()
                     .min_w_0()
                     .truncate()
                     .text_sm()
                     .text_color(theme.muted_foreground)
-                    .child(repo.label())
+                    .child(label.clone())
+                    .tooltip(move |window, cx| Tooltip::new(label.clone()).build(window, cx))
             }))
             .child(
                 Button::new("new-window")
+                    .when(compact_header, |button| button.small())
                     .ghost()
                     .label("New window")
                     .on_click(cx.listener(|view, _, _, cx| view.open_new_window(cx))),
             )
-            .child(self.language_button(cx))
-            .children(self.worktree.repo.is_some().then(|| self.review_button(cx)));
+            .child(
+                self.language_button(cx)
+                    .when(compact_header, |button| button.small()),
+            )
+            .children(self.worktree.repo.is_some().then(|| {
+                self.review_button(cx)
+                    .when(compact_header, |button| button.small())
+            }));
 
         let diff = if self.worktree.repo.is_none() {
             self.recent_folders_view(cx).into_any_element()
@@ -93,7 +106,7 @@ impl Render for Review {
                         .gap_3()
                         .items_center()
                         .px_3()
-                        .py_2()
+                        .py_1()
                         .border_b_1()
                         .border_color(theme.border)
                         .child(
@@ -139,13 +152,20 @@ impl Render for Review {
                     has_navigation(&self.languages.catalog, repo, &change.path)
                 });
             let hint = if self.worktree.is_scanning() {
-                Some("Refreshing changes…")
+                Some(
+                    self.worktree
+                        .branch_progress
+                        .unwrap_or("Refreshing changes…"),
+                )
             } else if self.diff.pending.is_some() {
                 Some("Loading diff…")
             } else if self.navigation.is_looking_up() {
                 Some("Finding definition…")
             } else {
-                hunk_notice
+                self.worktree
+                    .message
+                    .as_deref()
+                    .or(hunk_notice)
                     .or(self.navigation.message.as_deref())
                     .or(navigation_available.then_some("Ctrl-click a symbol"))
             };
@@ -179,7 +199,7 @@ impl Render for Review {
                         .gap_1()
                         .items_center()
                         .px_3()
-                        .py_2()
+                        .py_1()
                         .border_b_1()
                         .border_color(theme.border)
                         .children(self.navigation.jump.is_some().then(|| {
@@ -251,6 +271,12 @@ impl Render for Review {
                         .px_3()
                         .py_1()
                         .text_sm()
+                        .when(self.worktree.git_failure.is_some(), |banner| {
+                            banner
+                                .bg(theme.danger.opacity(0.07))
+                                .border_b_1()
+                                .border_color(theme.border)
+                        })
                         .text_color(
                             if hunk_notice == Some(hint) || self.worktree.git_failure.is_some() {
                                 theme.foreground
@@ -276,7 +302,7 @@ impl Render for Review {
                 .into_any_element()
         } else {
             let message = if self.worktree.is_scanning() {
-                "Reading worktree…"
+                self.worktree.branch_progress.unwrap_or("Reading worktree…")
             } else if self.diff.pending.is_some() {
                 "Loading diff…"
             } else if let Some(message) = &self.worktree.message {
