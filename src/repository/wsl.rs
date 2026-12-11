@@ -1,55 +1,161 @@
+use super::console::{GitAction, GitOutcome, STDERR_LIMIT, stderr_excerpt};
 use super::{OUTPUT_LIMIT, Repository, Result};
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::process::{Child, ChildStdin, Command, Stdio};
-use std::sync::{Mutex, mpsc};
+use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant};
 
 const REPLY_TIMEOUT: Duration = Duration::from_secs(40);
 const BRIDGE_SCRIPT: &str = include_str!("wsl.sh");
+const HELPER_READY: &[u8] = b"unstaged-wsl 1\n";
+const HELPER_FAILURE: i32 = -1;
 
 #[derive(Debug, Default)]
 pub(super) struct Transport {
     connection: Mutex<Option<Connection>>,
 }
 
+enum AttemptEvent<'a> {
+    Start { retry: bool },
+    Finish(&'a Result<Reply>),
+}
+
 impl Transport {
-    pub fn run(&self, repo: &Repository, operation: &str, args: &[&str]) -> Result<Reply> {
-        let directory = repo
-            .directory
-            .to_str()
-            .ok_or("Invalid WSL worktree path.")?;
-        let mut connection = self.connection.lock().map_err(|error| error.to_string())?;
-        let existing = connection.is_some();
-        if !existing {
-            *connection = Some(Connection::start(bridge_command(repo))?);
-        }
-        let mut result = connection
-            .as_mut()
-            .unwrap()
-            .request(directory, operation, args);
-        if existing
-            && result.as_ref().is_err_and(|error| {
-                matches!(
-                    error.kind(),
-                    io::ErrorKind::BrokenPipe | io::ErrorKind::UnexpectedEof
-                )
-            })
-        {
-            *connection = None;
-            *connection = Some(Connection::start(bridge_command(repo))?);
-            result = connection
-                .as_mut()
-                .unwrap()
-                .request(directory, operation, args);
-        }
-        if result.is_err() {
-            *connection = None;
-        }
-        let reply = result.map_err(|error| format!("The WSL worktree helper failed. {error}"))?;
-        if reply.stdout.len() > OUTPUT_LIMIT {
+    pub fn run_git(
+        &self,
+        repo: &Repository,
+        git_args: &[&str],
+        accepted_codes: &[i32],
+        limit: usize,
+        action: &GitAction,
+    ) -> Result<Vec<u8>> {
+        let blocks = (limit.div_ceil(1024) + 1).to_string();
+        let arguments = [[blocks.as_str()].as_slice(), git_args].concat();
+        let mut attempt = None;
+        let reply = self.run_recorded(repo, "git", &arguments, |event| match event {
+            AttemptEvent::Start { retry } => attempt = Some(action.start(repo, git_args, retry)),
+            AttemptEvent::Finish(result) => {
+                let attempt = attempt.take().unwrap();
+                match result {
+                    Ok(reply) => {
+                        let limited =
+                            reply.stdout.len() > limit || reply.stdout.len() > OUTPUT_LIMIT;
+                        let outcome = if limited {
+                            GitOutcome::Failed(format!(
+                                "Command output exceeded the preview size limit (exit status {}).",
+                                reply.code
+                            ))
+                        } else if reply.code == 124 && !accepted_codes.contains(&reply.code) {
+                            GitOutcome::Failed(
+                                "The Git command timed out (exit status 124).".into(),
+                            )
+                        } else {
+                            GitOutcome::Exited {
+                                code: Some(reply.code),
+                                expected: accepted_codes.contains(&reply.code),
+                            }
+                        };
+                        attempt.finish(
+                            outcome,
+                            reply.stdout.len(),
+                            limited,
+                            &reply.stderr,
+                            reply.stderr_truncated,
+                        );
+                    }
+                    Err(error) => {
+                        attempt.finish(GitOutcome::Failed(error.clone()), 0, false, &[], false)
+                    }
+                }
+            }
+        })?;
+        if reply.stdout.len() > limit {
             return Err("Command output exceeded the preview size limit.".into());
         }
-        Ok(reply)
+        let description = format!(
+            "run Git {}",
+            git_args
+                .get(super::git::GIT_OPTIONS.len())
+                .unwrap_or(&"command")
+        );
+        reply.checked(&description, accepted_codes)
+    }
+
+    pub fn run(&self, repo: &Repository, operation: &str, args: &[&str]) -> Result<Reply> {
+        self.run_recorded(repo, operation, args, |_| {})
+    }
+
+    fn run_recorded(
+        &self,
+        repo: &Repository,
+        operation: &str,
+        args: &[&str],
+        mut observe: impl FnMut(AttemptEvent<'_>),
+    ) -> Result<Reply> {
+        observe(AttemptEvent::Start { retry: false });
+        let setup = (|| {
+            let directory = repo
+                .directory
+                .to_str()
+                .ok_or("Invalid WSL worktree path.")?;
+            let connection = self.connection.lock().map_err(|error| error.to_string())?;
+            Ok((directory, connection))
+        })();
+        let (directory, mut connection) = match setup {
+            Ok(setup) => setup,
+            Err(error) => {
+                let result = Err(error);
+                observe(AttemptEvent::Finish(&result));
+                return result;
+            }
+        };
+        let mut retry = false;
+        loop {
+            let existing = connection.is_some();
+            let mut retryable = false;
+            let result = (|| {
+                if !existing {
+                    *connection = Some(Connection::start(bridge_command(repo))?);
+                }
+                let result = connection
+                    .as_mut()
+                    .unwrap()
+                    .request(directory, operation, args);
+                retryable = existing
+                    && result.as_ref().is_err_and(|error| {
+                        matches!(
+                            error.kind(),
+                            io::ErrorKind::BrokenPipe | io::ErrorKind::UnexpectedEof
+                        )
+                    });
+                if result.is_err() {
+                    *connection = None;
+                }
+                result
+                    .map_err(|error| format!("The WSL worktree helper failed. {error}"))
+                    .and_then(|reply| {
+                        if reply.code == HELPER_FAILURE {
+                            let error = stderr_excerpt(&reply.stderr, reply.stderr_truncated);
+                            return Err(format!(
+                                "The WSL worktree helper failed. {}",
+                                error.trim()
+                            ));
+                        }
+                        Ok(reply)
+                    })
+            })();
+            observe(AttemptEvent::Finish(&result));
+            if retryable && !retry {
+                retry = true;
+                observe(AttemptEvent::Start { retry: true });
+                continue;
+            }
+            let reply = result?;
+            if reply.stdout.len() > OUTPUT_LIMIT {
+                return Err("Command output exceeded the preview size limit.".into());
+            }
+            return Ok(reply);
+        }
     }
 }
 
@@ -73,7 +179,108 @@ fn bridge_command(repo: &Repository) -> Command {
 struct Connection {
     child: Option<Child>,
     input: Option<ChildStdin>,
+    startup: Option<mpsc::Receiver<io::Result<()>>>,
     replies: mpsc::Receiver<io::Result<Reply>>,
+    launcher_stderr: Arc<Mutex<LauncherOutput>>,
+    stderr_done: mpsc::Receiver<bool>,
+    received_reply: bool,
+}
+
+#[derive(Debug, Default)]
+struct LauncherOutput {
+    bytes: Vec<u8>,
+    truncated: bool,
+}
+
+impl LauncherOutput {
+    fn append(&mut self, bytes: &[u8]) {
+        let keep = bytes.len().min(STDERR_LIMIT - self.bytes.len());
+        self.bytes.extend_from_slice(&bytes[..keep]);
+        self.truncated |= keep < bytes.len();
+    }
+
+    fn excerpt(&self, complete: bool, stream: &str) -> String {
+        if self.bytes.is_empty() {
+            return String::new();
+        }
+        let high_zeroes = self
+            .bytes
+            .chunks_exact(2)
+            .filter(|pair| pair[1] == 0)
+            .count();
+        let low_zeroes = self
+            .bytes
+            .chunks_exact(2)
+            .filter(|pair| pair[0] == 0)
+            .count();
+        let utf16 = self.bytes.starts_with(&[0xff, 0xfe])
+            || (high_zeroes >= 2 && high_zeroes > low_zeroes * 2);
+        let decoded;
+        let bytes = if utf16 {
+            let units: Vec<_> = self
+                .bytes
+                .chunks_exact(2)
+                .map(|pair| u16::from_le_bytes([pair[0], pair[1]]))
+                .collect();
+            decoded = String::from_utf16_lossy(&units);
+            decoded.trim_start_matches('\u{feff}').as_bytes()
+        } else {
+            &self.bytes
+        };
+        let truncated = self.truncated || !complete;
+        let mut excerpt = stderr_excerpt(bytes, truncated);
+        if truncated {
+            excerpt.push_str(&format!("\n[launcher {stream} truncated]"));
+        }
+        excerpt
+    }
+}
+
+fn read_startup(reader: &mut impl BufRead) -> io::Result<()> {
+    let mut reader = reader.take((STDERR_LIMIT + HELPER_READY.len()) as u64);
+    let mut output = LauncherOutput::default();
+    let mut line = Vec::new();
+    loop {
+        line.clear();
+        if reader.read_until(b'\n', &mut line)? == 0 {
+            let exhausted = reader.limit() == 0;
+            let (kind, message) = if exhausted {
+                (
+                    io::ErrorKind::InvalidData,
+                    "The helper startup output exceeded its limit.",
+                )
+            } else {
+                (
+                    io::ErrorKind::UnexpectedEof,
+                    "The helper closed its output before it was ready.",
+                )
+            };
+            let diagnostic = output.excerpt(!exhausted, "stdout");
+            return Err(io::Error::new(
+                kind,
+                format!("{message} {}", diagnostic.trim()).trim_end(),
+            ));
+        }
+        // A launcher message can end without a newline or have a UTF-16LE newline.
+        if line.ends_with(HELPER_READY) {
+            return Ok(());
+        }
+        output.append(&line);
+    }
+}
+
+fn receive<T>(
+    receiver: &mpsc::Receiver<io::Result<T>>,
+    wait: Duration,
+    timeout: &'static str,
+) -> io::Result<T> {
+    receiver.recv_timeout(wait).map_err(|error| match error {
+        mpsc::RecvTimeoutError::Timeout => io::Error::new(io::ErrorKind::TimedOut, timeout),
+        mpsc::RecvTimeoutError::Disconnected => io::Error::new(
+            io::ErrorKind::UnexpectedEof,
+            "The helper closed its output.",
+        ),
+    })?
 }
 
 impl Connection {
@@ -81,14 +288,37 @@ impl Connection {
         let mut child = command
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(Stdio::null())
+            .stderr(Stdio::piped())
             .spawn()
             .map_err(|error| format!("Could not start the WSL worktree helper. {error}"))?;
         let input = child.stdin.take().expect("piped helper input");
         let stdout = child.stdout.take().expect("piped helper output");
+        let mut stderr = child.stderr.take().expect("piped launcher diagnostics");
+        let launcher_stderr = Arc::new(Mutex::new(LauncherOutput::default()));
+        let captured = launcher_stderr.clone();
+        let (stderr_send, stderr_done) = mpsc::sync_channel(1);
+        std::thread::spawn(move || {
+            let mut buffer = [0; 4096];
+            let complete = loop {
+                let size = match stderr.read(&mut buffer) {
+                    Ok(0) => break true,
+                    Ok(size) => size,
+                    Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+                    Err(_) => break false,
+                };
+                captured.lock().unwrap().append(&buffer[..size]);
+            };
+            let _ = stderr_send.send(complete);
+        });
+        let (startup_send, startup) = mpsc::sync_channel(1);
         let (send, replies) = mpsc::sync_channel(1);
         std::thread::spawn(move || {
             let mut reader = BufReader::new(stdout);
+            let result = read_startup(&mut reader);
+            let ready = result.is_ok();
+            if startup_send.send(result).is_err() || !ready {
+                return;
+            }
             loop {
                 let reply = Reply::read_from(&mut reader);
                 let done = reply.is_err();
@@ -100,7 +330,11 @@ impl Connection {
         Ok(Self {
             child: Some(child),
             input: Some(input),
+            startup: Some(startup),
             replies,
+            launcher_stderr,
+            stderr_done,
+            received_reply: false,
         })
     }
 
@@ -119,19 +353,45 @@ impl Connection {
             frame.extend_from_slice(field.as_bytes());
             frame.push(0);
         }
-        self.input.as_mut().unwrap().write_all(&frame)?;
-        self.replies
-            .recv_timeout(REPLY_TIMEOUT)
-            .map_err(|error| match error {
-                mpsc::RecvTimeoutError::Timeout => io::Error::new(
-                    io::ErrorKind::TimedOut,
-                    "The helper did not return a reply.",
-                ),
-                mpsc::RecvTimeoutError::Disconnected => io::Error::new(
-                    io::ErrorKind::UnexpectedEof,
-                    "The helper closed its output.",
-                ),
-            })?
+        let started = Instant::now();
+        let result = (|| {
+            if let Some(startup) = self.startup.take() {
+                receive(&startup, REPLY_TIMEOUT, "The helper did not start.")?;
+            }
+            self.input.as_mut().unwrap().write_all(&frame)?;
+            receive(
+                &self.replies,
+                REPLY_TIMEOUT.saturating_sub(started.elapsed()),
+                "The helper did not return a reply.",
+            )
+        })();
+        match result {
+            Ok(reply) => {
+                self.received_reply = true;
+                Ok(reply)
+            }
+            Err(error) if !self.received_reply => {
+                // A failed launcher can close stdout before its stderr reader finishes.
+                let wait = REPLY_TIMEOUT
+                    .saturating_sub(started.elapsed())
+                    .min(Duration::from_millis(100));
+                let complete = self.stderr_done.recv_timeout(wait) == Ok(true);
+                let diagnostic = self
+                    .launcher_stderr
+                    .lock()
+                    .unwrap()
+                    .excerpt(complete, "stderr");
+                if diagnostic.trim().is_empty() {
+                    Err(error)
+                } else {
+                    Err(io::Error::new(
+                        error.kind(),
+                        format!("{error} {}", diagnostic.trim()),
+                    ))
+                }
+            }
+            Err(error) => Err(error),
+        }
     }
 }
 
@@ -158,6 +418,7 @@ pub(super) struct Reply {
     pub code: i32,
     pub stdout: Vec<u8>,
     stderr: Vec<u8>,
+    stderr_truncated: bool,
 }
 
 impl Reply {
@@ -173,7 +434,14 @@ impl Reply {
         let code = fields.next().and_then(|field| field.parse::<i32>().ok());
         let out_size = fields.next().and_then(|field| field.parse::<usize>().ok());
         let err_size = fields.next().and_then(|field| field.parse::<usize>().ok());
-        let (Some(code), Some(out_size), Some(err_size)) = (code, out_size, err_size) else {
+        let stderr_truncated = fields.next().and_then(|field| match field {
+            "0" => Some(false),
+            "1" => Some(true),
+            _ => None,
+        });
+        let (Some(code), Some(out_size), Some(err_size), Some(stderr_truncated)) =
+            (code, out_size, err_size, stderr_truncated)
+        else {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 "Invalid helper reply.",
@@ -197,6 +465,7 @@ impl Reply {
             code,
             stdout,
             stderr,
+            stderr_truncated,
         })
     }
 
@@ -207,7 +476,7 @@ impl Reply {
         if self.code == 124 {
             return Err(format!("Timed out while trying to {action}."));
         }
-        let error = String::from_utf8_lossy(&self.stderr);
+        let error = stderr_excerpt(&self.stderr, self.stderr_truncated);
         Err(format!("Could not {action}. {}", error.trim()))
     }
 }
@@ -222,6 +491,287 @@ fn embeds_a_bash_script_with_lf_line_endings() {
 mod tests {
     use super::*;
     use std::{fs, path::PathBuf};
+
+    fn failed_launcher(diagnostic: &[u8], stream: &str) -> Connection {
+        let escaped: String = diagnostic
+            .iter()
+            .map(|byte| format!("\\x{byte:02x}"))
+            .collect();
+        let mut command = Command::new("/bin/bash");
+        command.args([
+            "-c",
+            "printf '%b' \"$1\" >&\"$2\"; exit 1",
+            "launcher",
+            &escaped,
+            stream,
+        ]);
+        Connection::start(command).unwrap()
+    }
+
+    #[test]
+    fn reports_redacted_launcher_errors_in_utf8_and_windows_utf16() {
+        let text = concat!(
+            "Не удалось запустить дистрибутив. ",
+            "No distribution with the supplied name exists.\n",
+            "Error code: Wsl/Service/WSL_E_DISTRO_NOT_FOUND\n",
+            "https://user:launcher-secret@example.test/?token=query-secret\n",
+            "Authorization: Bearer header-secret\n",
+        );
+        let utf16: Vec<_> = text.encode_utf16().flat_map(u16::to_le_bytes).collect();
+        let with_bom = [vec![0xff, 0xfe], utf16.clone()].concat();
+        for bytes in [text.as_bytes(), utf16.as_slice(), with_bom.as_slice()] {
+            for stream in ["1", "2"] {
+                let mut connection = failed_launcher(bytes, stream);
+                let error = connection
+                    .request("/repo", "git", &["--version"])
+                    .err()
+                    .unwrap();
+                assert_eq!(error.kind(), io::ErrorKind::UnexpectedEof);
+                let message = error.to_string();
+                assert!(message.contains("No distribution with the supplied name exists."));
+                assert!(message.contains("WSL_E_DISTRO_NOT_FOUND"));
+                for secret in ["launcher-secret", "query-secret", "header-secret"] {
+                    assert!(!message.contains(secret));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn separates_launcher_stdout_from_binary_replies() {
+        let warning = "WSL startup message\r\n";
+        let utf16: Vec<_> = warning.encode_utf16().flat_map(u16::to_le_bytes).collect();
+        for prefix in [warning.as_bytes(), utf16.as_slice(), b"No newline"] {
+            let bytes = [prefix, HELPER_READY, b"0 3 0 0\na\0b", b"extra output\n"].concat();
+            let mut reader = BufReader::with_capacity(3, &bytes[..]);
+            read_startup(&mut reader).unwrap();
+            assert_eq!(Reply::read_from(&mut reader).unwrap().stdout, b"a\0b");
+            assert_eq!(
+                Reply::read_from(&mut reader).err().unwrap().kind(),
+                io::ErrorKind::InvalidData
+            );
+        }
+    }
+
+    #[test]
+    fn bounds_launcher_stdout_before_the_startup_marker() {
+        let mut bytes = b"WSL startup failed\nhttps://user:clipped-secret".to_vec();
+        bytes.resize(STDERR_LIMIT + HELPER_READY.len() + 1, b'0');
+        bytes.extend_from_slice(HELPER_READY);
+        let error = read_startup(&mut &bytes[..]).unwrap_err();
+        let message = error.to_string();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+        assert!(message.contains("WSL startup failed"));
+        assert!(message.contains("[launcher stdout truncated]"));
+        assert!(!message.contains("clipped-secret"));
+        assert!(message.len() < STDERR_LIMIT + 200);
+    }
+
+    #[test]
+    fn drains_large_launcher_diagnostics_and_omits_clipped_credentials() {
+        let mut command = Command::new("/bin/bash");
+        command.args([
+            "-c",
+            concat!(
+                "printf 'WSL launcher failed\\nhttps://user:clipped-secret' >&2; ",
+                "printf '%0200000d' 0 >&2; exit 1",
+            ),
+        ]);
+        let mut connection = Connection::start(command).unwrap();
+        let started = Instant::now();
+        let error = connection
+            .request("/repo", "source", &["file", "20"])
+            .err()
+            .unwrap();
+        assert!(started.elapsed() < Duration::from_secs(5));
+        let message = error.to_string();
+        assert!(message.contains("WSL launcher failed"));
+        assert!(message.contains("[launcher stderr truncated]"));
+        assert!(!message.contains("clipped-secret"));
+        assert!(message.len() < super::super::console::STDERR_LIMIT + 200);
+        assert_eq!(
+            connection.launcher_stderr.lock().unwrap().bytes.len(),
+            super::super::console::STDERR_LIMIT
+        );
+    }
+
+    #[test]
+    fn redacts_partial_launcher_diagnostics_before_stderr_closes() {
+        let captured = LauncherOutput {
+            bytes: b"https://user:unfinished-secret".to_vec(),
+            truncated: false,
+        };
+        let excerpt = captured.excerpt(false, "stderr");
+        assert!(excerpt.contains("[launcher stderr truncated]"));
+        assert!(!excerpt.contains("unfinished-secret"));
+    }
+
+    #[test]
+    fn keeps_launcher_stderr_out_of_valid_and_later_replies() {
+        let mut command = Command::new("/bin/bash");
+        command.args([
+            "-c",
+            concat!(
+                "printf 'startup noise' >&2; ",
+                "printf 'unstaged-wsl 1\\n'; ",
+                "for field in 1 2 3; do IFS= read -r -d '' value; done; ",
+                "printf '0 2 0 0\\nok'; exec 1>&-; cat >/dev/null",
+            ),
+        ]);
+        let mut connection = Connection::start(command).unwrap();
+        let reply = connection.request("/repo", "source", &[]).unwrap();
+        assert_eq!(reply.stdout, b"ok");
+        assert!(reply.stderr.is_empty());
+        let error = connection.request("/repo", "source", &[]).err().unwrap();
+        assert!(!error.to_string().contains("startup noise"));
+    }
+
+    #[test]
+    fn records_dead_connection_and_successful_retry() {
+        let history = super::super::console::GitHistory::default();
+        let repo = Repository {
+            directory: std::env::temp_dir(),
+            distro: None,
+            wsl: None,
+            git_history: history.clone(),
+            git_action: None,
+            language_roots: Default::default(),
+            base: String::new(),
+            branch: String::new(),
+        };
+        let dead = Connection::start(Command::new("/bin/true")).unwrap();
+        let transport = Transport {
+            connection: Mutex::new(Some(dead)),
+        };
+        let action = history.action("Refresh", false);
+        let arguments = [super::super::git::GIT_OPTIONS, &["--version"]].concat();
+        let output = transport
+            .run_git(&repo, &arguments, &[0], 1024, &action)
+            .unwrap();
+        assert!(output.starts_with(b"git version "));
+        let entries = history.entries();
+        assert_eq!(entries.len(), 2);
+        assert!(!entries[0].retry);
+        assert!(entries[0].failed());
+        assert!(entries[1].retry);
+        assert_eq!(entries[1].status(), "Exit 0");
+        assert_eq!(entries[0].action_id, entries[1].action_id);
+
+        let parent = tempfile::tempdir().unwrap();
+        let missing = Repository {
+            directory: parent.path().join("worktree"),
+            ..repo
+        };
+        fs::create_dir(&missing.directory).unwrap();
+        fs::rename(&missing.directory, parent.path().join("moved")).unwrap();
+        history.clear();
+        let error = transport
+            .run_git(&missing, &arguments, &[0, 1], 1024, &action)
+            .unwrap_err();
+        assert!(error.contains("No such file or directory"));
+        let entries = history.entries();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].status(), "Failed");
+        assert!(
+            entries[0]
+                .transcript()
+                .contains("No such file or directory")
+        );
+
+        history.clear();
+        let transport = Transport::default();
+        assert!(
+            transport
+                .run_git(&missing, &arguments, &[0], 1024, &action)
+                .is_err()
+        );
+        let entries = history.entries();
+        assert_eq!(entries.len(), 1);
+        assert!(entries[0].failed());
+        assert!(
+            entries[0]
+                .transcript()
+                .contains("Could not start the WSL worktree helper")
+        );
+    }
+
+    #[test]
+    fn reports_missing_git_as_a_helper_failure() {
+        let path = tempfile::tempdir().unwrap();
+        let mut command = Command::new("/bin/bash");
+        command
+            .args([
+                "-c",
+                r#"
+for tool in mktemp stat rm cat head; do
+    ln -s "$(command -v "$tool")" "$1/$tool" || exit 1
+done
+PATH=$1
+eval "$2""#,
+                "helper",
+            ])
+            .arg(path.path())
+            .arg(BRIDGE_SCRIPT);
+        let connection = Connection::start(command).unwrap();
+        let transport = Transport {
+            connection: Mutex::new(Some(connection)),
+        };
+        let history = super::super::console::GitHistory::default();
+        let action = history.action("Refresh", false);
+        let repo = Repository {
+            directory: path.path().into(),
+            distro: None,
+            wsl: None,
+            git_history: history.clone(),
+            git_action: None,
+            language_roots: Default::default(),
+            base: String::new(),
+            branch: String::new(),
+        };
+        let error = transport
+            .run_git(&repo, &["--version"], &[0, 127], 1024, &action)
+            .unwrap_err();
+        assert!(error.contains("Git is unavailable on the worktree host."));
+        let entries = history.entries();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].status(), "Failed");
+        assert!(
+            entries[0]
+                .transcript()
+                .contains("Install Git or add it to PATH.")
+        );
+    }
+
+    #[test]
+    fn omits_clipped_credential_line_from_failure_message() {
+        let reply = Reply {
+            code: 1,
+            stdout: Vec::new(),
+            stderr: b"Git failed\nhttps://user:private-token".to_vec(),
+            stderr_truncated: true,
+        };
+        let error = reply.checked("run Git fetch", &[0]).unwrap_err();
+        assert!(error.contains("Git failed"));
+        assert!(!error.contains("private-token"));
+    }
+
+    #[test]
+    fn rejects_invalid_stderr_truncation_flags() {
+        for header in [b"0 0 0\n".as_slice(), b"0 0 0 2\n", b"0 0 4097 1\n"] {
+            assert_eq!(
+                Reply::read_from(&mut io::Cursor::new(header))
+                    .err()
+                    .unwrap()
+                    .kind(),
+                io::ErrorKind::InvalidData
+            );
+        }
+        assert!(
+            Reply::read_from(&mut io::Cursor::new(b"0 0 0 1\n"))
+                .unwrap()
+                .stderr_truncated
+        );
+    }
 
     #[test]
     fn exchanges_framed_requests_in_one_process() {
@@ -332,5 +882,36 @@ mod tests {
             .request(root_path, "git", &["2", "cat-file", "blob", object])
             .unwrap();
         assert_eq!(capped.stdout, vec![b'x'; 2048]);
+        assert!(!capped.stderr_truncated);
+
+        let verbose = connection
+            .request(
+                root_path,
+                "git",
+                &[
+                    "5121",
+                    "-c",
+                    "alias.verbose=!printf '%05000d' 0 >&2; exit 1",
+                    "verbose",
+                ],
+            )
+            .unwrap();
+        assert_eq!(verbose.code, 1);
+        assert_eq!(verbose.stderr.len(), 4096);
+        assert!(verbose.stderr_truncated);
+        let short = connection
+            .request(root_path, "git", &["5121", "not-a-real-git-command"])
+            .unwrap();
+        assert!(!short.stderr.is_empty());
+        assert!(!short.stderr_truncated);
+
+        let git_exit = connection
+            .request(
+                root_path,
+                "git",
+                &["5121", "-c", "alias.failed=!exit 127", "failed"],
+            )
+            .unwrap();
+        assert_eq!(git_exit.code, 127);
     }
 }

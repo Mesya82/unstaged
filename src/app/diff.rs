@@ -9,7 +9,7 @@ use gpui_kit::{
 
 use crate::{
     languages::{self, Catalog},
-    repository::{Change, FileRevision, OUTDATED, Repository, Result},
+    repository::{Change, FileRevision, GitAction, OUTDATED, Repository, Result},
 };
 
 use super::Review;
@@ -182,6 +182,7 @@ impl Review {
         self.sidebar.reveal(index, &self.worktree.changes);
         self.navigation.clear_destination();
         self.worktree.message = None;
+        self.worktree.git_failure = None;
         self.notes.clear_jump();
         self.activate_note_editor_if_needed(index);
 
@@ -226,12 +227,19 @@ impl Review {
         let changes = self.worktree.changes.clone();
         let languages = self.languages.catalog.clone();
         let generation = languages.generation;
+        let background = self.diff.pending != Some(index);
+        let label = if background {
+            "Prefetch diff"
+        } else {
+            "Open diff"
+        };
+        let action = self.git_console.history.action(label, background);
         self.diff.loading = Some((
             index,
             cx.spawn(async move |view, cx| {
-                let result = cx
+                let (result, failure) = cx
                     .background_executor()
-                    .spawn(async move { load_diff(&repo, &change, &languages) })
+                    .spawn(async move { load_diff_for_action(&repo, &change, &languages, action) })
                     .await;
                 let _ = view.update(cx, |view, cx| {
                     if !Arc::ptr_eq(&view.worktree.changes, &changes)
@@ -262,7 +270,7 @@ impl Review {
                         }
                         Err(error) if requested => {
                             view.diff.land_on_hunk = None;
-                            view.show_error(error);
+                            view.show_git_error(error, failure);
                         }
                         _ => {}
                     }
@@ -350,6 +358,22 @@ impl Review {
     }
 }
 
+fn load_diff_for_action(
+    repo: &Repository,
+    change: &Change,
+    languages: &Catalog,
+    action: GitAction,
+) -> (Result<DiffSnapshot>, Option<u64>) {
+    let repo = repo.with_git_action(action.clone());
+    let result = load_diff(&repo, change, languages);
+    let failure = result
+        .as_ref()
+        .err()
+        .filter(|error| error.as_str() != OUTDATED)
+        .map(|error| action.record_failure(error, &repo.label()));
+    (result, failure)
+}
+
 pub(super) fn load_diff(
     repo: &Repository,
     change: &Change,
@@ -387,4 +411,35 @@ pub(super) fn load_diff(
 pub(super) fn highlight(file: DiffFile, repo: &Repository, catalog: &Catalog) -> DiffFile {
     let language = languages::language_for(file.path().as_str(), repo, catalog);
     file.with_language(language)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Catalog, Repository, load_diff_for_action};
+    use crate::repository::GitHistory;
+
+    #[test]
+    fn links_a_non_utf8_patch_error_and_preserves_the_git_exit_status() {
+        let directory = tempfile::tempdir().unwrap();
+        let git = std::process::Command::new("git")
+            .current_dir(directory.path())
+            .args(["init", "--quiet", "--template="])
+            .output()
+            .unwrap();
+        assert!(git.status.success());
+        std::fs::write(directory.path().join("text.txt"), b"caf\xe9\n").unwrap();
+        let (repo, changes) = Repository::open(directory.path().to_owned(), None).unwrap();
+        let history = GitHistory::default();
+        let action = history.action("Open diff", false);
+        let (result, failure) =
+            load_diff_for_action(&repo, &changes[0], &Catalog::default(), action);
+
+        assert!(matches!(result, Err(error) if error.contains("UTF-8")));
+        let entries = history.entries();
+        assert_eq!(entries.len(), 2);
+        assert_eq!(entries[0].status(), "Exit 1 (expected)");
+        assert_eq!(failure, Some(entries[1].id));
+        assert!(entries[1].failed());
+        assert!(entries[1].transcript().contains("UTF-8"));
+    }
 }

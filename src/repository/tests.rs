@@ -70,7 +70,14 @@ fn opens_real_worktree_and_reads_diffs_without_changing_the_index() {
         "+untracked contents",
     );
 
-    let (repo, _) = Repository::open(root.clone()).unwrap();
+    let history = GitHistory::default();
+    let open = history.action("Open folder", false);
+    let (repo, _) = Repository::open(root.clone(), Some(open)).unwrap();
+    let opened = history.entries();
+    assert_eq!(opened.len(), 3);
+    assert!(opened.iter().all(|entry| {
+        entry.action_id == opened[0].action_id && !entry.background && !entry.failed()
+    }));
     let index_before_baseline_reads = fs::read(root.join(".git/index")).unwrap();
     assert_eq!(
         repo.read_baseline_source(Path::new("tracked.txt")).unwrap(),
@@ -108,10 +115,54 @@ fn opens_real_worktree_and_reads_diffs_without_changing_the_index() {
         .find(|change| change.path == "tracked.txt")
         .unwrap();
     assert!(refreshed.patch(tracked).unwrap().contains("+changed again"));
+    let untracked = changes.iter().find(|change| change.untracked).unwrap();
+    assert!(
+        refreshed
+            .patch(untracked)
+            .unwrap()
+            .contains("+untracked contents")
+    );
+    let entries = history.entries();
+    let entry = entries.last().unwrap();
+    let mut log = String::new();
+    let ranges = entry.write_log(&mut log);
+    assert!(log.lines().next().unwrap().contains("git diff · Exit 1"));
+    assert_eq!(&log[ranges.command], "git diff");
+    assert_eq!(&log[ranges.status], "Exit 1 (expected)");
+    assert!(
+        log.lines()
+            .nth(1)
+            .unwrap()
+            .starts_with("  $ git --no-optional-locks")
+    );
+    let transcript = entry.transcript();
+    assert!(transcript.contains("Exit 1 (expected)"));
+    assert!(transcript.contains("content omitted"));
+    assert!(!transcript.contains("untracked contents"));
+    let refreshed_entries = history.entries();
+    assert_eq!(
+        refreshed_entries
+            .iter()
+            .filter(|entry| entry.action == "Refresh")
+            .count(),
+        2
+    );
+
+    let invalid_history = GitHistory::default();
+    let invalid = invalid_history.action("Open folder", false);
+    let error =
+        Repository::open(root.join("missing directory"), Some(invalid.clone())).unwrap_err();
+    assert!(error.contains("Could not run Git rev-parse"));
+    let failures = invalid_history.entries();
+    assert_eq!(failures.len(), 1);
+    let failed = &failures[0];
+    assert_eq!(Some(failed.id), invalid.failure_id());
+    assert!(failed.transcript().contains("missing directory"));
+    assert!(failed.transcript().contains("Could not run Git rev-parse"));
 
     let nested = root.join("subdirectory");
     fs::create_dir(&nested).unwrap();
-    let (repo, changes) = Repository::open(nested).unwrap();
+    let (repo, changes) = Repository::open(nested, None).unwrap();
     assert_eq!(repo.branch, "main");
     assert!(changes.iter().any(|change| change.path == "tracked.txt"));
     let tracked = Path::new("tracked.txt");
@@ -132,7 +183,7 @@ fn assert_review(
     untracked_line: &str,
 ) {
     let index = fs::read(root.join(".git/index")).unwrap();
-    let (repo, changes) = Repository::open(root.clone()).unwrap();
+    let (repo, changes) = Repository::open(root.clone(), None).unwrap();
     assert_eq!(repo.branch, "main");
     assert_eq!(changes.len(), 2);
     let baseline = repo.read_baseline_source(Path::new(tracked)).unwrap();
@@ -208,7 +259,7 @@ fn reports_head_to_worktree_metadata_and_move_patches_without_index_writes() {
     fs::write(root.join("empty"), "").unwrap();
     fs::write(root.join("ignored"), "ignored\n").unwrap();
     let index = fs::read(root.join(".git/index")).unwrap();
-    let (repo, changes) = Repository::open(root.to_owned()).unwrap();
+    let (repo, changes) = Repository::open(root.to_owned(), None).unwrap();
     let find = |path: &str| changes.iter().find(|change| change.path == path).unwrap();
     let check = |path, kind, added, removed| {
         let change = find(path);
@@ -304,7 +355,7 @@ fn finds_wsl_distro_and_linux_path_from_windows_picker_paths() {
         r"\\wsl.localhost\Ubuntu\home\review space",
         r"\\?\UNC\wsl$\Ubuntu\home\review space",
     ] {
-        let (directory, distro) = location(path.into()).unwrap();
+        let (directory, distro) = location(Path::new(path)).unwrap();
         assert_eq!(directory.as_os_str(), "/home/review space");
         assert_eq!(distro.as_deref(), Some("Ubuntu"));
     }

@@ -2,11 +2,12 @@
 
 Status: MVP draft. Unstaged is a cross-platform desktop Git client with code navigation in diffs. Windows is the first distribution and test platform, with support for local Git worktrees and Linux worktrees in WSL 2.
 
-The preview focuses on reviewing changes and handing feedback to coding agents. The longer-term workflow includes browsing history, creating and switching branches, staging and committing changes, and pushing to remotes. LSP support adds symbol navigation from the working-tree diff. [Git client roadmap](implementation-plan.md#git-client-roadmap)
+The preview focuses on reviewing changes and handing feedback to coding agents. LSP support adds symbol navigation from the working-tree diff. The roadmap covers history, branch management, staging and commits, push and pull, and stashes. [Git client roadmap](implementation-plan.md#git-client-roadmap)
 
 ## Recent folders
 
 - Launching Unstaged without a folder argument opens **Recent folders** in the main window. **Open folder** remains available. On a first launch or after removing the last entry, show **No recent folders** next to that action.
+- Launch Unstaged again or choose **New window** to review another worktree alongside the current one. Each window has its own review, diff, and Git Console state. Closing a window leaves the other reviews open.
 - Show up to 20 successfully opened Git worktrees, most recent first. Each row shows the folder name and path, with the distro name for WSL. Use the resolved worktree root so opening a subfolder or using either WSL share alias updates the same entry. Keep linked worktrees and the same Linux path in different distros as separate entries.
 - Click a row or press Enter on the focused row to open it in **Changes**, including when the worktree is clean. Show opening progress while Git runs. A folder passed on the command line opens directly. Both entry points and the folder picker update recency after a successful open.
 - Load the list from local app data off the UI thread. Git, folder availability checks, and WSL startup for an entry happen when the user opens it. The list persists across restarts and executable replacement.
@@ -32,6 +33,15 @@ The preview focuses on reviewing changes and handing feedback to coding agents. 
 | Special entries | Show add, modify, delete, rename, mode change, conflict, symlink, and submodule metadata. Show a clear summary for binary, oversized, or unavailable content. A conflict is labeled as such even when some text is viewable. |
 
 Use the current Git worktree as the review boundary. Pre-existing edits appear alongside agent edits. The app preserves the worktree, index, and refs, and keeps review comments in local app data. Editing, staging, pushing, merge resolution, arbitrary branch comparisons, and agent orchestration are outside this release.
+
+## Git Console
+
+Open **Git Console** in a collapsible bottom panel to inspect Git commands run by Unstaged. The panel shows one scrollable console log with output directly below each command. **History** remains the view for commits. [IntelliJ IDEA Console](https://www.jetbrains.com/help/idea/version-control-tool-window-console-tab.html)
+
+- Group commands under the app action that caused them, such as **Open folder**, **Refresh**, **Switch branch**, or **Commit**. Each entry shows the actual Git arguments with credentials redacted, the working directory, Windows or WSL distro, start time, duration, and exit status or execution error. Label retries and show commands that are still running.
+- Show user actions and failures by default. **Show background commands** includes reads such as diff prefetch. For Git commands that return patches, file content, or machine-readable data, show a result summary and diagnostic text. For operations such as commit and push, preserve the available text from stdout and stderr, including multiline hook output. Label omitted or truncated output.
+- Show a short explanation when an action fails and provide **View in Git Console** to select the relevant command, including when opening a folder fails on the start screen. A failed commit preserves the message and refreshes the staged view so the user can inspect the resulting index. If Git never ran, show which prerequisite blocked the action.
+- Keep command history in memory for the window session, even while the panel is closed. Let users select and copy any text in the read-only log, copy the full visible log, and clear it. Use the same redacted text for display and copy. Leave environment values and stdin out of the transcript.
 
 ## Review comments
 

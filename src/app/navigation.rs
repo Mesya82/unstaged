@@ -272,10 +272,13 @@ impl Review {
         let changes = self.worktree.changes.clone();
         let languages = self.languages.catalog.clone();
         let server = self.navigation.server.clone();
+        let action = self.git_console.history.action("Go to definition", false);
+        let repo = repo.with_git_action(action.clone());
         self.diff.loading = None;
         self.navigation.warmup = None;
         self.arm_server_idle(cx);
         self.navigation.message = None;
+        self.worktree.git_failure = None;
         cx.notify();
 
         self.navigation.lookup = Some(cx.spawn(async move |view, cx| {
@@ -324,7 +327,7 @@ impl Review {
                 match result {
                     Ok(Some(target)) => view.show_definition(target, cx),
                     Ok(None) => view.navigation.message = Some("No definition found.".into()),
-                    Err(error) => view.show_error(error),
+                    Err(error) => view.show_git_error(error, action.failure_id()),
                 }
                 cx.notify();
             });
@@ -602,7 +605,7 @@ mod navigation_tests {
         ]);
         fs::write(&target_path, "export const answer = 2;\n").unwrap();
 
-        let (repo, changes) = Repository::open(root.to_owned()).unwrap();
+        let (repo, changes) = Repository::open(root.to_owned(), None).unwrap();
         let catalog = Catalog::default();
         let snapshot = Arc::new(load_diff(&repo, &changes[0], &catalog).unwrap());
         let destination = || Definition {

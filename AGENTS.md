@@ -2,6 +2,8 @@
 
 Read [the architecture guide](docs/architecture.md) before changing code. Use the [functional specification](docs/functional-spec.md) for user-facing behavior and the [implementation plan](docs/implementation-plan.md) for performance, UI, and release checks.
 
+Default to the newest available Sol model for delegated repository work, overriding the model defaults in the native-orchestration skill.
+
 ## Code ownership
 
 - Keep `main.rs` limited to startup arguments and `app::run`. Put window composition in `app.rs` and UI actions and state under `app/`.

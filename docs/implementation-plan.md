@@ -34,6 +34,8 @@ GPUI_SHADERS_DIR=/path/to/gpui-pre-d3d11-0.3.16/shaders \
   XWIN_ARCH=x86_64 cargo xwin build --release --target x86_64-pc-windows-msvc
 ```
 
+Before launching a Windows preview from a WSL share, copy `unstaged.exe` into a fresh preview directory for that build. This keeps Cargo rebuilds from replacing the file Windows is running.
+
 ## 1. Deliver the Git review shell
 
 The preview accepts a folder through **Recent folders**, **Open folder**, or as its first command-line argument. A repository supplied at launch starts scanning while the window initializes. On Windows, opening a `\\wsl.localhost\<distro>\…` or `\\wsl$\<distro>\…` folder starts a reusable helper in that distro for Git commands, file reads, and revision checks. Use **Refresh** to rescan the change list. When the displayed file changes, the preview keeps the current diff and shows **Changes available**.
@@ -46,6 +48,14 @@ The preview retains up to six recent prepared diffs with an estimated 24 MiB cac
 - Build Changes, split and inline views, hunk/file shortcuts, and diff search. Attach host-side change detection and coalesce bursts. Keep the existing review visible until the user refreshes, and use generation tags plus file-version checks to reject stale content. Watch linked worktree metadata as well as file edits. Handle concurrent deletes and rewrites without publishing a mixed file pair as current.
 
 Exit with the same clean, dirty, linked worktree and external edit scenarios passing on Windows NTFS and WSL ext4.
+
+### Git Console
+
+Instrument the current open and refresh actions before adding branch writes. Record command attempts in the repository execution layer and associate them with the action that started them. Normalize native and WSL results at that boundary, including the actual exit status, whether it was expected, and failures before Git started. Each WSL retry gets its own attempt record. The app owns the panel and failure links. [Git Console behavior](functional-spec.md#git-console)
+
+Keep the existing raw Git responses for parsers and diff rendering. Capture a bounded diagnostic excerpt and avoid copying bulk stdout into the console. The current native and WSL read paths cap stderr at 4 KiB, so propagate a truncation marker and give the write runner its own diagnostic budget before wiring it to commit. Redact known credential-bearing fields, such as URL user info and authorization headers, before storing or copying a transcript. Start with up to 200 entries and 4 MiB per window, with up to 64 KiB per diagnostic stream for writes. Keep the beginning and end if output exceeds the cap. Keep the attempt being recorded and prefer evicting older successful background entries. Logging issues must leave the underlying Git result available, and collecting diagnostics must keep file switches responsive with the panel closed.
+
+Verify native and WSL open and refresh, a normal diff exit status that Git uses to signal differences, and a failed Git launch. Once commits are available, use a real rejecting hook that writes to both streams. Check that **View in Git Console** selects that attempt and its output identifies the cause. Exercise verbose output, credential redaction in display and copy, and repeated diff prefetch against the memory cap.
 
 ## 2. Deliver inline review and agent handoff
 
@@ -85,11 +95,11 @@ TrendAI Behavior Monitoring labeled two development builds as **Crypto-ransomwar
 
 ## Git client roadmap
 
-Build on the preview's diff and review workflow in this order.
+Build on the preview's diff and review workflow in this order. The [Git Console](#git-console) supplies command diagnostics from the first branch write onward.
 
-1. **History and branches.** Browse commits and compare them using the existing diff viewer. List local branches, then add explicit create and switch actions. Report Git's refusal when a switch would overwrite local changes and refresh the view after a successful switch.
-2. **Stage and commit.** Show the index and worktree as separate comparisons when deciding what to commit. Add explicit staging and commit actions through the repository layer on the worktree's host. Preserve the net HEAD-to-worktree review view.
-3. **Push.** Show the remote and target branch, let the user set the upstream when needed, and run Git with the host's configured authentication. Surface rejected pushes and preserve the local commit so it can be retried.
+1. **History and branches.** Browse and compare commits. Add local branch listing, switch, create, and delete. [History specification](functional-spec.md#git-scope) · [Local branch behavior](git-workflows.md#1-local-branches)
+2. **Stage, commit, and push.** Add a commit view with staged and unstaged comparisons, then show the destination before a push. [Commit and push behavior](git-workflows.md#2-stage-commit-and-push)
+3. **Pull and stashes.** Start with fast-forward-only pull and stash list, preview, save, apply, and drop. Show conflicted files and open the worktree in a terminal or editor for resolution. [Pull](git-workflows.md#3-fetch-and-pull) · [Stashes](git-workflows.md#4-stashes) · [Conflict options](git-workflows.md#conflicts)
 
 The diff remains a review surface throughout these workflows. Keep working-tree definition lookup tied to live file revisions and keep review browsing read-only. Repository changes come from explicit Git actions.
 
@@ -115,6 +125,8 @@ Use 30 samples per primary latency scenario in a release build, report p50/p95, 
 Start with a per-side text limit of 2 MiB or 50,000 lines and a bounded comparison time. Validate that pathological inputs produce a named summary without hanging or silently truncating line mappings. Include CRLF, emoji and percent-encoded paths, whitespace-only edits, symlinks/reparse points, Git filters, partial clones, and server crashes. Check standard operations with known fixtures against Git itself and verify the app preserves HEAD, the index, and worktree contents.
 
 ## Automated UI verification
+
+For concurrent Windows reviews, use **New window** to open an NTFS and a WSL worktree side by side. Close either window and refresh the other, then check that both worktrees are listed in **Recent folders**.
 
 Build the first UI check into the prototype. Use a real worktree from the [fixture generator](../tests/create_review_fixture.py) on both NTFS and the WSL 2 Linux filesystem. It creates a new directory and verifies that the review includes a staged-plus-unstaged edit and an untracked file, skips canceled staged edits, stat-only changes and ignored files, and preserves HEAD and the index. Run `python3 tests/create_review_fixture.py /path/to/new-fixture` (or `py -3` on Windows). Add deterministic fake LSP responses for the UI tests and keep real C#, TypeScript, and Angular servers in the host integration suite.
 

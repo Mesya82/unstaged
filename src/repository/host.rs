@@ -1,5 +1,5 @@
 use super::{Repository, Result};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
 impl Repository {
@@ -44,7 +44,7 @@ impl Repository {
     }
 }
 
-pub(super) fn location(directory: PathBuf) -> Result<(PathBuf, Option<String>)> {
+pub(super) fn location(directory: &Path) -> Result<(PathBuf, Option<String>)> {
     #[cfg(windows)]
     {
         use std::path::{Component, Prefix};
@@ -67,5 +67,5 @@ pub(super) fn location(directory: PathBuf) -> Result<(PathBuf, Option<String>)> 
             return Ok((linux_path.into(), Some(distro.into())));
         }
     }
-    Ok((directory, None))
+    Ok((directory.to_path_buf(), None))
 }

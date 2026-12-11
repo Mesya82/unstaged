@@ -4,6 +4,7 @@ use std::sync::{Arc, Mutex};
 
 use serde::{Deserialize, Serialize};
 
+mod console;
 mod git;
 mod host;
 mod source;
@@ -48,6 +49,7 @@ impl Change {
     }
 }
 
+pub(crate) use console::{GitAction, GitHistory};
 pub use source::FileRevision;
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -61,15 +63,21 @@ pub struct Repository {
     pub(crate) directory: PathBuf,
     pub(crate) distro: Option<String>,
     wsl: Option<Arc<wsl::Transport>>,
+    git_history: GitHistory,
+    git_action: Option<GitAction>,
     language_roots: Arc<Mutex<LanguageRoots>>,
     base: String,
     pub branch: String,
 }
 
 impl Repository {
-    pub fn open(directory: PathBuf) -> Result<(Self, Vec<Change>)> {
-        let (directory, distro) = host::location(directory)?;
-        Self::open_at(WorktreeLocation { directory, distro })
+    pub fn open(directory: PathBuf, action: Option<GitAction>) -> Result<(Self, Vec<Change>)> {
+        let (directory, distro) = host::location(&directory).inspect_err(|error| {
+            if let Some(action) = &action {
+                action.record_failure(error, &directory.display().to_string());
+            }
+        })?;
+        Self::open_at(WorktreeLocation { directory, distro }, action)
     }
 
     pub(crate) fn location(&self) -> WorktreeLocation {
@@ -79,34 +87,56 @@ impl Repository {
         }
     }
 
-    pub(crate) fn open_at(location: WorktreeLocation) -> Result<(Self, Vec<Change>)> {
+    pub(crate) fn open_at(
+        location: WorktreeLocation,
+        action: Option<GitAction>,
+    ) -> Result<(Self, Vec<Change>)> {
         let WorktreeLocation { directory, distro } = location;
         let wsl = distro.as_ref().map(|_| Arc::new(wsl::Transport::default()));
+        let git_history = action
+            .as_ref()
+            .map(|action| action.history.clone())
+            .unwrap_or_default();
+        let action = action.unwrap_or_else(|| git_history.action("Open folder", false));
         let mut repo = Self {
             directory,
             distro,
             wsl,
+            git_history,
+            git_action: Some(action.clone()),
             language_roots: Arc::default(),
             base: String::new(),
             branch: String::new(),
         };
-        if repo.wsl.is_some() {
-            repo.directory = PathBuf::from(repo.line(&["rev-parse", "--show-toplevel"])?);
-            return repo.refresh();
-        }
+        repo.scan_open().inspect_err(|error| {
+            action.record_failure(error, &repo.label());
+        })
+    }
 
-        // Porcelain status paths are relative to the worktree root even from a subdirectory.
-        let (directory, output) = std::thread::scope(|scope| {
-            let directory = scope.spawn(|| repo.line(&["rev-parse", "--show-toplevel"]));
-            let output = repo.status_output();
-            (directory.join().unwrap(), output)
-        });
-        repo.directory = PathBuf::from(directory?);
-        repo.with_status(&output?)
+    fn scan_open(&mut self) -> Result<(Self, Vec<Change>)> {
+        self.directory = PathBuf::from(self.line(&["rev-parse", "--show-toplevel"])?);
+        self.with_status(&self.status_output()?)
     }
 
     pub fn refresh(&self) -> Result<(Self, Vec<Change>)> {
-        self.with_status(&self.status_output()?)
+        let action = self
+            .git_action
+            .clone()
+            .unwrap_or_else(|| self.git_history.action("Refresh", false));
+        let repo = self.with_git_action(action.clone());
+        repo.status_output()
+            .and_then(|output| repo.with_status(&output))
+            .inspect_err(|error| {
+                action.record_failure(error, &repo.label());
+            })
+    }
+
+    pub(crate) fn with_git_action(&self, action: GitAction) -> Self {
+        Self {
+            git_history: action.history.clone(),
+            git_action: Some(action),
+            ..self.clone()
+        }
     }
 
     fn status_output(&self) -> Result<Vec<u8>> {
@@ -144,6 +174,7 @@ impl Repository {
             Self {
                 base,
                 branch: branch.into(),
+                git_action: None,
                 language_roots: Arc::default(),
                 ..self.clone()
             },
