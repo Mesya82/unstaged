@@ -24,15 +24,17 @@ impl Transport {
     pub fn run_git(
         &self,
         repo: &Repository,
+        operation: &str,
         git_args: &[&str],
         accepted_codes: &[i32],
         limit: usize,
         action: &GitAction,
     ) -> Result<Vec<u8>> {
+        let write = operation == "git_write";
         let blocks = (limit.div_ceil(1024) + 1).to_string();
         let arguments = [[blocks.as_str()].as_slice(), git_args].concat();
         let mut attempt = None;
-        let reply = self.run_recorded(repo, "git", &arguments, |event| match event {
+        let mut reply = self.run_recorded(repo, operation, &arguments, |event| match event {
             AttemptEvent::Start { retry } => attempt = Some(action.start(repo, git_args, retry)),
             AttemptEvent::Finish(result) => {
                 let attempt = attempt.take().unwrap();
@@ -40,12 +42,15 @@ impl Transport {
                     Ok(reply) => {
                         let limited =
                             reply.stdout.len() > limit || reply.stdout.len() > OUTPUT_LIMIT;
-                        let outcome = if limited {
+                        let outcome = if limited && !write {
                             GitOutcome::Failed(format!(
                                 "Command output exceeded the preview size limit (exit status {}).",
                                 reply.code
                             ))
-                        } else if reply.code == 124 && !accepted_codes.contains(&reply.code) {
+                        } else if !write
+                            && reply.code == 124
+                            && !accepted_codes.contains(&reply.code)
+                        {
                             GitOutcome::Failed(
                                 "The Git command timed out (exit status 124).".into(),
                             )
@@ -57,7 +62,11 @@ impl Transport {
                         };
                         attempt.finish(
                             outcome,
-                            reply.stdout.len(),
+                            if write {
+                                reply.stdout.len().min(limit)
+                            } else {
+                                reply.stdout.len()
+                            },
                             limited,
                             &reply.stderr,
                             reply.stderr_truncated,
@@ -69,7 +78,9 @@ impl Transport {
                 }
             }
         })?;
-        if reply.stdout.len() > limit {
+        if write {
+            reply.stdout.truncate(limit);
+        } else if reply.stdout.len() > limit {
             return Err("Command output exceeded the preview size limit.".into());
         }
         let description = format!(
@@ -78,6 +89,9 @@ impl Transport {
                 .get(super::git::GIT_OPTIONS.len())
                 .unwrap_or(&"command")
         );
+        if !write && reply.code == 124 && !accepted_codes.contains(&reply.code) {
+            return Err(format!("Timed out while trying to {description}."));
+        }
         reply.checked(&description, accepted_codes)
     }
 
@@ -145,13 +159,14 @@ impl Transport {
                     })
             })();
             observe(AttemptEvent::Finish(&result));
-            if retryable && !retry {
+            // A lost write reply can mean Git already applied the mutation.
+            if operation != "git_write" && retryable && !retry {
                 retry = true;
                 observe(AttemptEvent::Start { retry: true });
                 continue;
             }
             let reply = result?;
-            if reply.stdout.len() > OUTPUT_LIMIT {
+            if operation != "git_write" && reply.stdout.len() > OUTPUT_LIMIT {
                 return Err("Command output exceeded the preview size limit.".into());
             }
             return Ok(reply);
@@ -271,10 +286,16 @@ fn read_startup(reader: &mut impl BufRead) -> io::Result<()> {
 
 fn receive<T>(
     receiver: &mpsc::Receiver<io::Result<T>>,
-    wait: Duration,
+    wait: Option<Duration>,
     timeout: &'static str,
 ) -> io::Result<T> {
-    receiver.recv_timeout(wait).map_err(|error| match error {
+    let result = match wait {
+        Some(wait) => receiver.recv_timeout(wait),
+        None => receiver
+            .recv()
+            .map_err(|_| mpsc::RecvTimeoutError::Disconnected),
+    };
+    result.map_err(|error| match error {
         mpsc::RecvTimeoutError::Timeout => io::Error::new(io::ErrorKind::TimedOut, timeout),
         mpsc::RecvTimeoutError::Disconnected => io::Error::new(
             io::ErrorKind::UnexpectedEof,
@@ -354,17 +375,27 @@ impl Connection {
             frame.push(0);
         }
         let started = Instant::now();
+        let write = operation == "git_write";
+        let mut write_started = false;
         let result = (|| {
             if let Some(startup) = self.startup.take() {
-                receive(&startup, REPLY_TIMEOUT, "The helper did not start.")?;
+                receive(&startup, Some(REPLY_TIMEOUT), "The helper did not start.")?;
             }
+            write_started = write;
             self.input.as_mut().unwrap().write_all(&frame)?;
             receive(
                 &self.replies,
-                REPLY_TIMEOUT.saturating_sub(started.elapsed()),
+                (!write).then(|| REPLY_TIMEOUT.saturating_sub(started.elapsed())),
                 "The helper did not return a reply.",
             )
         })();
+        if write_started && result.is_err() {
+            // Close the request stream and let Git finish before releasing the branch lock.
+            drop(self.input.take());
+            if let Some(mut child) = self.child.take() {
+                let _ = child.wait();
+            }
+        }
         match result {
             Ok(reply) => {
                 self.received_reply = true;
@@ -472,9 +503,6 @@ impl Reply {
     pub fn checked(self, action: &str, accepted: &[i32]) -> Result<Vec<u8>> {
         if accepted.contains(&self.code) {
             return Ok(self.stdout);
-        }
-        if self.code == 124 {
-            return Err(format!("Timed out while trying to {action}."));
         }
         let error = stderr_excerpt(&self.stderr, self.stderr_truncated);
         Err(format!("Could not {action}. {}", error.trim()))
@@ -627,6 +655,27 @@ mod tests {
     }
 
     #[test]
+    fn waits_for_write_completion_after_losing_the_reply() {
+        let fixture = tempfile::tempdir().unwrap();
+        let marker = fixture.path().join("write-completed");
+        let mut command = Command::new("/bin/bash");
+        command
+            .args([
+                "-c",
+                concat!(
+                    "printf 'unstaged-wsl 1\n'; ",
+                    "for field in 1 2 3; do IFS= read -r -d '' value || exit 1; done; ",
+                    "exec 1>&- 2>&-; sleep 0.1; : >\"$1\"",
+                ),
+                "helper",
+            ])
+            .arg(&marker);
+        let mut connection = Connection::start(command).unwrap();
+        assert!(connection.request("/repo", "git_write", &[]).is_err());
+        assert!(marker.is_file());
+    }
+
+    #[test]
     fn records_dead_connection_and_successful_retry() {
         let history = super::super::console::GitHistory::default();
         let repo = Repository {
@@ -637,7 +686,7 @@ mod tests {
             git_action: None,
             language_roots: Default::default(),
             base: String::new(),
-            branch: String::new(),
+            head: Default::default(),
         };
         let dead = Connection::start(Command::new("/bin/true")).unwrap();
         let transport = Transport {
@@ -646,7 +695,7 @@ mod tests {
         let action = history.action("Refresh", false);
         let arguments = [super::super::git::GIT_OPTIONS, &["--version"]].concat();
         let output = transport
-            .run_git(&repo, &arguments, &[0], 1024, &action)
+            .run_git(&repo, "git", &arguments, &[0], 1024, &action)
             .unwrap();
         assert!(output.starts_with(b"git version "));
         let entries = history.entries();
@@ -657,6 +706,21 @@ mod tests {
         assert_eq!(entries[1].status(), "Exit 0");
         assert_eq!(entries[0].action_id, entries[1].action_id);
 
+        history.clear();
+        let dead = Connection::start(Command::new("/bin/true")).unwrap();
+        let no_retry = Transport {
+            connection: Mutex::new(Some(dead)),
+        };
+        assert!(
+            no_retry
+                .run_git(&repo, "git_write", &arguments, &[0], 1024, &action)
+                .is_err()
+        );
+        let entries = history.entries();
+        assert_eq!(entries.len(), 1);
+        assert!(!entries[0].retry);
+        assert!(entries[0].failed());
+
         let parent = tempfile::tempdir().unwrap();
         let missing = Repository {
             directory: parent.path().join("worktree"),
@@ -666,7 +730,7 @@ mod tests {
         fs::rename(&missing.directory, parent.path().join("moved")).unwrap();
         history.clear();
         let error = transport
-            .run_git(&missing, &arguments, &[0, 1], 1024, &action)
+            .run_git(&missing, "git", &arguments, &[0, 1], 1024, &action)
             .unwrap_err();
         assert!(error.contains("No such file or directory"));
         let entries = history.entries();
@@ -682,7 +746,7 @@ mod tests {
         let transport = Transport::default();
         assert!(
             transport
-                .run_git(&missing, &arguments, &[0], 1024, &action)
+                .run_git(&missing, "git", &arguments, &[0], 1024, &action)
                 .is_err()
         );
         let entries = history.entries();
@@ -726,10 +790,10 @@ eval "$2""#,
             git_action: None,
             language_roots: Default::default(),
             base: String::new(),
-            branch: String::new(),
+            head: Default::default(),
         };
         let error = transport
-            .run_git(&repo, &["--version"], &[0, 127], 1024, &action)
+            .run_git(&repo, "git", &["--version"], &[0, 127], 1024, &action)
             .unwrap_err();
         assert!(error.contains("Git is unavailable on the worktree host."));
         let entries = history.entries();
@@ -884,21 +948,42 @@ eval "$2""#,
         assert_eq!(capped.stdout, vec![b'x'; 2048]);
         assert!(!capped.stderr_truncated);
 
-        let verbose = connection
+        connection
+            .request(root_path, "git_write", &["2", "add", "--", "large"])
+            .unwrap()
+            .checked("stage test blob", &[0])
+            .unwrap();
+        connection
             .request(
                 root_path,
-                "git",
-                &[
-                    "5121",
-                    "-c",
-                    "alias.verbose=!printf '%05000d' 0 >&2; exit 1",
-                    "verbose",
-                ],
+                "git_write",
+                &["2", "checkout-index", "--prefix=restored/", "--", "large"],
             )
+            .unwrap()
+            .checked("write test file", &[0])
             .unwrap();
-        assert_eq!(verbose.code, 1);
-        assert_eq!(verbose.stderr.len(), 4096);
-        assert!(verbose.stderr_truncated);
+        assert_eq!(
+            fs::read(root.join("restored/large")).unwrap(),
+            vec![b'x'; 4096]
+        );
+
+        for operation in ["git", "git_write"] {
+            let verbose = connection
+                .request(
+                    root_path,
+                    operation,
+                    &[
+                        "5121",
+                        "-c",
+                        "alias.verbose=!printf '%05000d' 0 >&2; exit 1",
+                        "verbose",
+                    ],
+                )
+                .unwrap();
+            assert_eq!(verbose.code, 1);
+            assert_eq!(verbose.stderr.len(), 4096);
+            assert!(verbose.stderr_truncated);
+        }
         let short = connection
             .request(root_path, "git", &["5121", "not-a-real-git-command"])
             .unwrap();

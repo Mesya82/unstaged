@@ -4,6 +4,7 @@ use std::sync::{Arc, Mutex};
 
 use serde::{Deserialize, Serialize};
 
+mod branches;
 mod console;
 mod git;
 mod host;
@@ -49,6 +50,7 @@ impl Change {
     }
 }
 
+pub(crate) use branches::{BranchCatalog, BranchHead, BranchOperation, LocalBranch};
 pub(crate) use console::{GitAction, GitHistory};
 pub use source::FileRevision;
 
@@ -67,7 +69,7 @@ pub struct Repository {
     git_action: Option<GitAction>,
     language_roots: Arc<Mutex<LanguageRoots>>,
     base: String,
-    pub branch: String,
+    pub(crate) head: BranchHead,
 }
 
 impl Repository {
@@ -106,7 +108,7 @@ impl Repository {
             git_action: Some(action.clone()),
             language_roots: Arc::default(),
             base: String::new(),
-            branch: String::new(),
+            head: BranchHead::default(),
         };
         repo.scan_open().inspect_err(|error| {
             action.record_failure(error, &repo.label());
@@ -156,6 +158,7 @@ impl Repository {
 
     fn with_status(&self, output: &[u8]) -> Result<(Self, Vec<Change>)> {
         let (head, branch, untracked, conflicts) = git::status(output)?;
+        let branch_head = self.branch_head(head, branch)?;
         let base = if head == "(initial)" {
             self.line(&["hash-object", "-t", "tree", "--stdin"])?
         } else {
@@ -173,7 +176,7 @@ impl Repository {
         Ok((
             Self {
                 base,
-                branch: branch.into(),
+                head: branch_head,
                 git_action: None,
                 language_roots: Arc::default(),
                 ..self.clone()

@@ -266,10 +266,14 @@ impl Review {
                 .small()
                 .label("View in Git Console")
                 .on_click(cx.listener(move |view, _, _, cx| {
-                    view.git_console.reveal = Some(id);
-                    view.set_git_console_open(true, cx);
+                    view.show_git_attempt(id, cx);
                 }))
         })
+    }
+
+    pub(super) fn show_git_attempt(&mut self, id: u64, cx: &mut Context<Self>) {
+        self.git_console.reveal = Some(id);
+        self.set_git_console_open(true, cx);
     }
 
     pub(super) fn git_console_view(

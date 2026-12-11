@@ -143,7 +143,7 @@ impl Review {
                 .child(
                     div()
                         .px_3()
-                        .py_2()
+                        .py_1p5()
                         .flex()
                         .flex_col()
                         .gap_1()
@@ -196,13 +196,7 @@ impl Review {
                                         )),
                                 ),
                         )
-                        .child(
-                            div()
-                                .text_xs()
-                                .text_color(theme.muted_foreground)
-                                .truncate()
-                                .child(repo.branch.clone()),
-                        ),
+                        .child(self.branch_button(repo, cx)),
                 )
                 .child(
                     uniform_list(
@@ -376,7 +370,7 @@ impl Review {
         };
         div()
             .px_2()
-            .child(button.ghost().small().w_full().h(px(28.)))
+            .child(button.ghost().small().w_full().h(px(26.)))
     }
 }
 

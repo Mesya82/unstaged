@@ -2,11 +2,14 @@ use std::{path::Path, sync::Arc, time::Duration};
 
 use gpui_kit::*;
 
-use crate::repository::{Change, GitAction, OUTDATED, Repository, Result};
+use crate::repository::{
+    BranchCatalog, BranchOperation, Change, GitAction, OUTDATED, Repository, Result,
+};
 
 use super::{Review, recent_folders};
 
 pub(super) type WorktreeScan = Result<(Repository, Vec<Change>)>;
+type BranchFailure = Option<(String, u64)>;
 
 #[derive(Default)]
 pub(super) struct Worktree {
@@ -16,6 +19,7 @@ pub(super) struct Worktree {
     pub(super) stale: bool,
     pub(super) message: Option<String>,
     pub(super) git_failure: Option<u64>,
+    pub(super) branch_progress: Option<&'static str>,
 }
 
 impl Worktree {
@@ -80,19 +84,53 @@ impl Review {
         let Some(repo) = self.worktree.repo.clone() else {
             return;
         };
-        let previous_path = self
-            .diff
-            .current
-            .as_ref()
-            .and_then(|current| self.worktree.changes.get(current.index))
-            .map(|change| change.path.clone());
+        let previous_path = self.displayed_path();
         self.prepare_scan();
         let action = self.git_console.history.action("Refresh", false);
         let repo = repo.with_git_action(action.clone());
         self.load_worktree(move || repo.refresh(), action, previous_path, false, cx);
     }
 
+    pub(super) fn write_branch(
+        &mut self,
+        catalog: Arc<BranchCatalog>,
+        operation: BranchOperation,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(repo) = self.worktree.repo.clone() else {
+            return;
+        };
+        let previous_path = self.displayed_path();
+        self.prepare_scan();
+        self.worktree.branch_progress = Some(operation.progress());
+        let action = self.git_console.history.action(operation.label(), false);
+        let repo = repo.with_git_action(action.clone());
+        let write = action.clone();
+        self.scan_worktree(
+            move || {
+                let failure = repo.change_branch(&catalog, operation).err().map(|error| {
+                    let id = write.record_failure(&error, &repo.label());
+                    (error, id)
+                });
+                (repo.refresh(), failure)
+            },
+            action,
+            previous_path,
+            false,
+            cx,
+        );
+    }
+
+    fn displayed_path(&self) -> Option<String> {
+        self.diff
+            .current
+            .as_ref()
+            .and_then(|current| self.worktree.changes.get(current.index))
+            .map(|change| change.path.clone())
+    }
+
     fn prepare_scan(&mut self) {
+        self.branches = Default::default();
         self.diff.cancel_file_load();
         self.worktree.message = None;
         self.worktree.git_failure = None;
@@ -107,22 +145,34 @@ impl Review {
         remember: bool,
         cx: &mut Context<Self>,
     ) {
+        self.scan_worktree(move || (scan(), None), action, previous_path, remember, cx);
+    }
+
+    fn scan_worktree(
+        &mut self,
+        scan: impl FnOnce() -> (WorktreeScan, BranchFailure) + Send + 'static,
+        action: GitAction,
+        previous_path: Option<String>,
+        remember: bool,
+        cx: &mut Context<Self>,
+    ) {
         self.worktree.scan = Some(cx.spawn(async move |view, cx| {
-            let (result, recent, failure) = cx
+            let (result, recent, failure, branch_failure) = cx
                 .background_executor()
                 .spawn(async move {
-                    let result = scan();
+                    let (result, branch_failure) = scan();
                     let recent = result
                         .as_ref()
                         .ok()
                         .filter(|_| remember)
                         .map(|(repo, _)| recent_folders::remember(repo.location()));
                     let failure = result.is_err().then(|| action.failure_id()).flatten();
-                    (result, recent, failure)
+                    (result, recent, failure, branch_failure)
                 })
                 .await;
             let _ = view.update(cx, |view, cx| {
                 view.worktree.scan = None;
+                let branch_write = view.worktree.branch_progress.take().is_some();
                 if let Some(recent) = recent {
                     view.recent.apply(recent);
                 }
@@ -146,7 +196,24 @@ impl Review {
                         view.select(selected, cx);
                         view.reload_notes(cx);
                     }
-                    Err(error) => view.show_git_error(error, failure),
+                    Err(error) => {
+                        if branch_write {
+                            view.diff.current = None;
+                            view.diff.cache.clear();
+                            view.worktree.changes = Arc::default();
+                            view.sidebar.set_changes(&[], false);
+                            view.worktree.stale = true;
+                        }
+                        view.show_git_error(error, failure);
+                    }
+                }
+                if let Some((error, id)) = branch_failure {
+                    let error = view
+                        .worktree
+                        .message
+                        .as_ref()
+                        .map_or_else(|| error.clone(), |scan| format!("{error}\n{scan}"));
+                    view.show_git_error(error, Some(id));
                 }
                 cx.notify();
             });

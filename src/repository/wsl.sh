@@ -15,17 +15,31 @@ source_path() {
     esac
 }
 
+bounded_output() {
+    head -c "$1"
+    cat >/dev/null
+}
+
 run_request() {
     if ! cd -P -- "$directory"; then
         helper_failed=1
         return 1
     fi
     case "$operation" in
-        git)
+        git|git_write)
             if ! type -P git >/dev/null; then
                 printf 'Git is unavailable on the worktree host. Install Git or add it to PATH.\n' >&2
                 helper_failed=1
                 return 1
+            fi
+            if [[ "$operation" == git_write ]]; then
+                # Bound command output without limiting files Git writes into the worktree.
+                {
+                    git "${arguments[@]:1}" </dev/null 2>&3 |
+                        bounded_output "$((arguments[0] * 1024))"
+                    exit "${PIPESTATUS[0]}"
+                } 3>&1 1>&4 | bounded_output 4097 >&2
+                return "${PIPESTATUS[0]}"
             fi
             # Limit temporary files even if Git or a filter generates unexpectedly large output.
             (set +o posix; ulimit -f "${arguments[0]}" && timeout --kill-after=1s 30s git "${arguments[@]:1}" </dev/null)
@@ -68,7 +82,7 @@ while IFS= read -r -d '' directory; do
         arguments+=("$argument")
     done
     helper_failed=0
-    run_request >"$temp/out" 2>"$temp/err"
+    run_request >"$temp/out" 2>"$temp/err" 4>&1
     code=$?
     # Keep helper failures distinct from every possible Git exit code.
     if ((helper_failed)); then code=-1; fi

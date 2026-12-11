@@ -1,3 +1,4 @@
+mod branches;
 mod changes_view;
 mod comments;
 mod diff;
@@ -15,6 +16,7 @@ use gpui_kit::*;
 use crate::repository::{GitAction, GitHistory, Repository};
 
 use self::{
+    branches::BranchPicker,
     changes_view::ChangesSidebar,
     comments::ReviewNotes,
     diff::DiffPane,
@@ -37,6 +39,7 @@ struct Review {
     languages: LanguageSettings,
     notes: ReviewNotes,
     git_console: GitConsole,
+    branches: BranchPicker,
 }
 
 impl Review {
