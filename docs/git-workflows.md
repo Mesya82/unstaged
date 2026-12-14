@@ -2,7 +2,7 @@
 
 Proposed for releases after the read-only review preview. [History and file history](functional-spec.md#git-scope) already have their own specification.
 
-Keep **Changes** focused on reviewing the whole worktree against HEAD. Put branch actions in the branch picker. Open a separate **Commit** view for the index, and show **Fetch**, **Pull**, and **Push** beside the current branch and upstream. Each write starts from an explicit action and records its commands and results in [Git Console](functional-spec.md#git-console).
+Use **Changes** for review, staging, and committing. The sidebar lists Staged and Unstaged files. **Review file** opens the net diff against HEAD, and the footer opens the commit message. Put branch actions in the branch picker. Show **Fetch**, **Pull**, and **Push** beside the current branch and upstream. Each write starts from an explicit action and records its commands and results in [Git Console](functional-spec.md#git-console).
 
 ## 1. Local branches
 
@@ -18,7 +18,7 @@ Use the branch-only switch operation and disable remote-name guessing when a loc
 
 ## 2. Stage, commit, and push
 
-- **Stage and unstage files.** Show **Staged** (HEAD to index) and **Unstaged** (index to working tree). A partially staged file appears in both lists. Stage and unstage selected paths, including new files, deletions, and both sides of a detected rename. Unstaging updates the index and preserves working files. Start with whole files. Hunk staging can follow after the index comparison and stale-diff checks are proven. [Git status](https://git-scm.com/docs/git-status) · [Git restore](https://git-scm.com/docs/git-restore)
+- **Stage and unstage files.** Show **Staged** (HEAD to index) and **Unstaged** (index to working tree). A partially staged file appears in both lists. Stage and unstage selected paths, including new files, deletions, and both sides of a detected rename. Ctrl-click toggles a file and Shift-click selects a range within the same section. Any selected file’s action applies to the selection. The section header action applies to every eligible file in that section. Unstaging updates the index and preserves working files. Start with whole files. Hunk staging can follow after the index comparison and stale-diff checks are proven. [Git status](https://git-scm.com/docs/git-status) · [Git restore](https://git-scm.com/docs/git-restore)
 - **Commit.** Show what is staged, the active branch, and a message field. Commit the existing index, including on an unborn branch. Honor the repository's hooks and signing configuration. If identity, signing, or a hook blocks the commit, keep the message and link to that attempt in **Git Console**. On success, show the commit ID and refresh the view. [Git commit](https://git-scm.com/docs/git-commit)
 - **Push.** Show the local branch, remote, destination branch, and the latest known outgoing commits. On the first push, make the destination explicit and offer to set the upstream. Push the selected branch without forcing. Use the repository host's configured credentials and hooks. If the remote rejects the push, keep the local commit and show the rejection and relevant next action. Commit and Push remain individually available. [Git push](https://git-scm.com/docs/git-push)
 

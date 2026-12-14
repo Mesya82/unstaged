@@ -5,6 +5,7 @@ use std::sync::{Arc, Mutex};
 use serde::{Deserialize, Serialize};
 
 mod branches;
+mod commit;
 mod console;
 mod git;
 mod host;
@@ -51,6 +52,7 @@ impl Change {
 }
 
 pub(crate) use branches::{BranchCatalog, BranchHead, BranchOperation, LocalBranch};
+pub(crate) use commit::{CommitIndex, IndexEdit, IndexSide};
 pub(crate) use console::{GitAction, GitHistory};
 pub use source::FileRevision;
 
@@ -159,11 +161,7 @@ impl Repository {
     fn with_status(&self, output: &[u8]) -> Result<(Self, Vec<Change>)> {
         let (head, branch, untracked, conflicts) = git::status(output)?;
         let branch_head = self.branch_head(head, branch)?;
-        let base = if head == "(initial)" {
-            self.line(&["hash-object", "-t", "tree", "--stdin"])?
-        } else {
-            head.into()
-        };
+        let base = self.diff_base(head)?;
 
         let mut args = vec!["diff", "--raw", "--numstat", "-z", "-M"];
         args.extend_from_slice(git::DIFF_OPTIONS);
@@ -183,6 +181,14 @@ impl Repository {
             },
             changes,
         ))
+    }
+
+    fn diff_base(&self, oid: &str) -> Result<String> {
+        if oid == "(initial)" {
+            self.line(&["hash-object", "-t", "tree", "--stdin"])
+        } else {
+            Ok(oid.into())
+        }
     }
 }
 

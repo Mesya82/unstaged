@@ -1,6 +1,7 @@
 mod branches;
 mod changes_view;
 mod comments;
+mod commit;
 mod diff;
 mod git_console;
 mod language_settings;
@@ -19,6 +20,7 @@ use self::{
     branches::BranchPicker,
     changes_view::ChangesSidebar,
     comments::ReviewNotes,
+    commit::CommitView,
     diff::DiffPane,
     git_console::GitConsole,
     language_settings::LanguageSettings,
@@ -40,6 +42,7 @@ struct Review {
     notes: ReviewNotes,
     git_console: GitConsole,
     branches: BranchPicker,
+    commit: CommitView,
 }
 
 impl Review {

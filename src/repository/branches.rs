@@ -265,7 +265,7 @@ impl Repository {
         operation: BranchOperation,
         directory: &Path,
     ) -> Result<()> {
-        let _lock = self.lock_branch_writes(directory)?;
+        let _lock = self.lock_git_writes(directory)?;
         let actual = self.branch_catalog()?;
         if expected.head != actual.head {
             return Err(
@@ -327,7 +327,7 @@ impl Repository {
         }
     }
 
-    fn lock_branch_writes(&self, directory: &Path) -> Result<File> {
+    pub(super) fn lock_git_writes(&self, directory: &Path) -> Result<File> {
         let common = self.line(&["rev-parse", "--path-format=absolute", "--git-common-dir"])?;
         let common = if cfg!(windows) && self.distro.is_none() {
             common.to_lowercase()
@@ -348,6 +348,6 @@ impl Repository {
             lock.lock()?;
             Ok::<_, std::io::Error>(lock)
         })();
-        lock.map_err(|error| format!("Could not lock branch operations. {error}"))
+        lock.map_err(|error| format!("Could not lock Git writes. {error}"))
     }
 }

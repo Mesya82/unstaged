@@ -119,9 +119,9 @@ impl GitAction {
 
     pub(super) fn start(&self, repo: &Repository, args: &[&str], retry: bool) -> GitAttempt {
         let started = Instant::now();
-        let label = args
-            .get(super::git::GIT_OPTIONS.len())
-            .map_or_else(|| "git".into(), |arg| format!("git {}", diagnostic(arg)));
+        let subcommand = args.get(super::git::GIT_OPTIONS.len()).copied();
+        let label =
+            subcommand.map_or_else(|| "git".into(), |arg| format!("git {}", diagnostic(arg)));
         let mut argv = String::from("git");
         for arg in args {
             use std::fmt::Write as _;
@@ -146,6 +146,7 @@ impl GitAction {
             history: self.history.clone(),
             id,
             started,
+            show_stdout: subcommand == Some("commit"),
         }
     }
 
@@ -172,6 +173,7 @@ impl GitAction {
             outcome,
             stdout_bytes: 0,
             stdout_limited: false,
+            stdout: None,
             stderr: String::new(),
             stderr_truncated: false,
         }));
@@ -194,6 +196,7 @@ pub(crate) struct GitEntry {
     outcome: GitOutcome,
     stdout_bytes: usize,
     stdout_limited: bool,
+    stdout: Option<(String, bool)>,
     stderr: String,
     stderr_truncated: bool,
 }
@@ -224,6 +227,7 @@ impl GitEntry {
                 command.label.capacity() + command.argv.capacity()
             })
             + self.location.capacity()
+            + self.stdout.as_ref().map_or(0, |(text, _)| text.capacity())
             + self.stderr.capacity()
             + match &self.outcome {
                 GitOutcome::Failed(message) => message.capacity(),
@@ -296,7 +300,7 @@ impl GitEntry {
                     " · stdout limit exceeded ({} bytes captured)",
                     self.stdout_bytes
                 );
-            } else if self.stdout_bytes > 0 {
+            } else if self.stdout_bytes > 0 && self.stdout.is_none() {
                 let _ = write!(
                     text,
                     " · stdout {} bytes (content omitted)",
@@ -310,6 +314,18 @@ impl GitEntry {
         let details_end = text.len();
         if let GitOutcome::Failed(message) = &self.outcome {
             let _ = write!(text, "\n  {message}");
+        }
+        if let Some((stdout, truncated)) = &self.stdout {
+            text.push_str("\n  stdout");
+            for line in stdout.lines() {
+                let _ = write!(text, "\n  {line}");
+            }
+            if *truncated {
+                text.push_str("\n  [stdout truncated]");
+            }
+        }
+        if self.stdout.is_some() && !self.stderr.is_empty() {
+            text.push_str("\n  stderr");
         }
         for line in self.stderr.lines() {
             let _ = write!(text, "\n  {line}");
@@ -337,13 +353,14 @@ pub(super) struct GitAttempt {
     history: GitHistory,
     id: u64,
     started: Instant,
+    show_stdout: bool,
 }
 
 impl GitAttempt {
     pub(super) fn finish(
         self,
         outcome: GitOutcome,
-        stdout_bytes: usize,
+        stdout: &[u8],
         stdout_limited: bool,
         stderr: &[u8],
         stderr_truncated: bool,
@@ -354,13 +371,21 @@ impl GitAttempt {
             outcome => outcome,
         };
         let stderr = stderr_excerpt(stderr, stderr_truncated);
+        let stdout_excerpt = (self.show_stdout && !stdout.is_empty()).then(|| {
+            let truncated = stdout_limited || stdout.len() > STDERR_LIMIT;
+            (
+                stderr_excerpt(&stdout[..stdout.len().min(STDERR_LIMIT)], truncated),
+                truncated,
+            )
+        });
         let mut history = self.history.0.lock().unwrap();
         if let Some(entry) = history.entries.iter_mut().find(|entry| entry.id == self.id) {
             let entry = Arc::make_mut(entry);
             entry.duration = Some(duration);
             entry.outcome = outcome;
-            entry.stdout_bytes = stdout_bytes;
+            entry.stdout_bytes = stdout.len();
             entry.stdout_limited = stdout_limited;
+            entry.stdout = stdout_excerpt;
             entry.stderr = stderr;
             entry.stderr_truncated = stderr_truncated;
             history.changed(self.id);
@@ -547,10 +572,11 @@ mod tests {
             history: history.clone(),
             id,
             started: Instant::now(),
+            show_stdout: false,
         }
         .finish(
             GitOutcome::Failed("Could not read the file.".into()),
-            0,
+            &[],
             false,
             &[],
             false,

@@ -1,25 +1,26 @@
 use std::collections::HashSet;
 
 use gpui_kit::{
-    base::{Disableable as _, Selectable as _, StyledExt as _},
+    base::{Selectable as _, StyledExt as _},
     component::{
-        ActiveTheme as _, Icon, IconName, Sizable as _,
-        button::{Button, ButtonGroup, ButtonVariants as _},
+        ActiveTheme as _, Sizable as _,
+        button::{Button, ButtonGroup},
+        tooltip::Tooltip,
     },
     *,
 };
 
-use crate::repository::{Change, ChangeKind};
+use crate::repository::{Change, CommitIndex, IndexSide};
 
 use super::Review;
 
-enum Row {
+pub(super) enum Row {
     File { index: usize, depth: usize },
     Folder { path: String, depth: usize },
 }
 
 impl Row {
-    fn file_index(&self) -> Option<usize> {
+    pub(super) fn file_index(&self) -> Option<usize> {
         match self {
             Self::File { index, .. } => Some(*index),
             Self::Folder { .. } => None,
@@ -32,20 +33,53 @@ pub(super) struct ChangesSidebar {
     tree: bool,
     rows: Vec<Row>,
     collapsed: HashSet<String>,
-    scroll: UniformListScrollHandle,
+    staged: Vec<Row>,
+    unstaged: Vec<Row>,
 }
 
 impl ChangesSidebar {
     pub(super) fn set_changes(&mut self, changes: &[Change], new_worktree: bool) {
         if new_worktree {
             self.collapsed.clear();
-            self.scroll = UniformListScrollHandle::new();
+            self.staged.clear();
+            self.unstaged.clear();
         }
         self.rebuild(changes);
     }
 
     fn rebuild(&mut self, changes: &[Change]) {
-        self.rows = if self.tree {
+        self.rows = self.rows_for(changes);
+    }
+
+    pub(super) fn rebuild_index(&mut self, index: &CommitIndex) {
+        self.staged = self.rows_for(index.changes(IndexSide::Staged));
+        self.unstaged = self.rows_for(index.changes(IndexSide::Unstaged));
+    }
+
+    pub(super) fn index_rows(&self, side: IndexSide) -> &[Row] {
+        match side {
+            IndexSide::Staged => &self.staged,
+            IndexSide::Unstaged => &self.unstaged,
+        }
+    }
+
+    pub(super) fn is_collapsed(&self, path: &str) -> bool {
+        self.collapsed.contains(path)
+    }
+
+    pub(super) fn reveal_path(&mut self, path: &str, index: &CommitIndex) {
+        let expanded = path
+            .match_indices('/')
+            .fold(false, |expanded, (separator, _)| {
+                self.collapsed.remove(&path[..separator]) || expanded
+            });
+        if expanded {
+            self.rebuild_index(index);
+        }
+    }
+
+    fn rows_for(&self, changes: &[Change]) -> Vec<Row> {
+        if self.tree {
             tree_rows(changes, &self.collapsed)
         } else {
             let mut indices = (0..changes.len()).collect::<Vec<_>>();
@@ -57,31 +91,13 @@ impl ChangesSidebar {
                 .into_iter()
                 .map(|index| Row::File { index, depth: 0 })
                 .collect()
-        };
+        }
     }
 
     fn position(&self, index: usize) -> Option<usize> {
         self.rows
             .iter()
             .position(|row| row.file_index() == Some(index))
-    }
-
-    pub(super) fn reveal(&mut self, index: usize, changes: &[Change]) {
-        if self.tree
-            && let Some(change) = changes.get(index)
-        {
-            let mut expanded = false;
-            for (separator, _) in change.path.match_indices('/') {
-                expanded |= self.collapsed.remove(&change.path[..separator]);
-            }
-            if expanded {
-                self.rebuild(changes);
-            }
-        }
-        if let Some(position) = self.position(index) {
-            self.scroll
-                .scroll_to_item(position, ScrollStrategy::Nearest);
-        }
     }
 
     pub(super) fn adjacent_file(&self, index: usize, count: usize, forward: bool) -> Option<usize> {
@@ -97,7 +113,7 @@ impl ChangesSidebar {
     }
 }
 
-fn file_parts(path: &str) -> (&str, &str) {
+pub(super) fn file_parts(path: &str) -> (&str, &str) {
     path.rsplit_once('/').unwrap_or(("", path))
 }
 
@@ -129,7 +145,7 @@ fn tree_rows(changes: &[Change], collapsed: &HashSet<String>) -> Vec<Row> {
 }
 
 impl Review {
-    pub(super) fn changes_sidebar(&self, cx: &Context<Self>) -> Option<Div> {
+    pub(super) fn changes_sidebar(&self, window: &Window, cx: &Context<Self>) -> Option<Div> {
         let repo = self.worktree.repo.as_ref()?;
         let theme = cx.theme();
         let tree = self.sidebar.tree;
@@ -144,25 +160,38 @@ impl Review {
                     div()
                         .px_3()
                         .py_1p5()
+                        .flex_shrink_0()
                         .flex()
                         .flex_col()
                         .gap_1()
+                        .border_b_1()
+                        .border_color(theme.border)
+                        .child(self.branch_button(repo, cx))
                         .child(
                             div()
                                 .flex()
                                 .items_center()
                                 .justify_between()
-                                .gap_2()
+                                .gap_1()
                                 .child(
-                                    div().min_w_0().truncate().text_sm().font_semibold().child(
-                                        format!("Changes ({})", self.worktree.changes.len()),
-                                    ),
+                                    div()
+                                        .id("changes-count")
+                                        .min_w_0()
+                                        .truncate()
+                                        .text_sm()
+                                        .font_semibold()
+                                        .child(format!("Changes ({})", self.worktree.changes.len()))
+                                        .tooltip(|window, cx| {
+                                            Tooltip::new("Files changed against HEAD")
+                                                .build(window, cx)
+                                        }),
                                 )
                                 .child(
                                     ButtonGroup::new("changes-view")
                                         .compact()
                                         .outline()
                                         .small()
+                                        .flex_shrink_0()
                                         .child(
                                             Button::new("flat-changes")
                                                 .label("Flat")
@@ -175,208 +204,42 @@ impl Review {
                                         )
                                         .on_click(cx.listener(
                                             |review, selected: &Vec<usize>, _, cx| {
-                                                let Some(&mode) = selected.first() else {
-                                                    return;
-                                                };
-                                                let tree = mode == 1;
-                                                if review.sidebar.tree != tree {
-                                                    review.sidebar.tree = tree;
+                                                if let Some(&mode) = selected.first() {
+                                                    review.sidebar.tree = mode == 1;
                                                     review
                                                         .sidebar
                                                         .rebuild(&review.worktree.changes);
-                                                    if let Some(index) = review.selected_change() {
-                                                        review.sidebar.reveal(
-                                                            index,
-                                                            &review.worktree.changes,
-                                                        );
+                                                    if let Some(index) = &review.commit.index {
+                                                        review.sidebar.rebuild_index(index);
                                                     }
+                                                    review.reveal_staging_selection();
                                                     cx.notify();
                                                 }
                                             },
                                         )),
                                 ),
-                        )
-                        .child(self.branch_button(repo, cx)),
+                        ),
                 )
-                .child(
-                    uniform_list(
-                        "changed-files",
-                        self.sidebar.rows.len(),
-                        cx.processor(|review, range: std::ops::Range<usize>, _, cx| {
-                            range
-                                .map(|index| review.change_row(&review.sidebar.rows[index], cx))
-                                .collect::<Vec<_>>()
-                        }),
-                    )
-                    .track_scroll(&self.sidebar.scroll)
-                    .flex_1()
-                    .min_h_0()
-                    .pb_2(),
-                ),
+                .child(self.staging_files(cx))
+                .child(self.commit_footer(window, cx)),
         )
     }
 
-    fn selected_change(&self) -> Option<usize> {
-        self.diff
-            .pending
-            .or_else(|| self.diff.current.as_ref().map(|file| file.index))
-    }
-
-    fn change_row(&self, row: &Row, cx: &Context<Self>) -> Div {
-        let theme = cx.theme();
-        let muted = theme.muted_foreground;
-        let depth = match row {
-            Row::File { depth, .. } | Row::Folder { depth, .. } => *depth,
-        };
-        let content = div()
-            .w_full()
-            .min_w_0()
-            .flex()
-            .items_center()
-            .gap_1p5()
-            .pl(px(depth.min(8) as f32 * 12.));
-        let button = match row {
-            Row::File { index, .. } => {
-                let index = *index;
-                let change = &self.worktree.changes[index];
-                let (directory, name) = file_parts(&change.path);
-                let accent_text = |color: Hsla| color.blend(theme.foreground.opacity(0.5));
-                let added = accent_text(theme.success);
-                let removed = accent_text(theme.danger);
-                let (status, color) = match &change.kind {
-                    ChangeKind::Modified => ("Modified", muted),
-                    ChangeKind::Moved { .. } => ("Moved", accent_text(theme.info)),
-                    ChangeKind::Removed => ("Removed", removed),
-                    ChangeKind::Added => ("Added", added),
-                    ChangeKind::Conflicted => ("Conflict", accent_text(theme.warning)),
-                };
-                let path = match &change.kind {
-                    ChangeKind::Moved { from } => format!("{from} → {}", change.path),
-                    _ => change.path.clone(),
-                };
-                let origin = if change.untracked {
-                    " · Untracked"
-                } else {
-                    ""
-                };
-                let show_directory = !self.sidebar.tree && !directory.is_empty();
-                let file_name = div().min_w_0().truncate().child(name.to_owned());
-                let file_name = if show_directory {
-                    file_name.max_w(relative(0.8))
-                } else {
-                    file_name
-                };
-                let mut counts = div()
-                    .flex()
-                    .gap_1()
-                    .flex_shrink_0()
-                    .text_xs()
-                    .font_family(theme.mono_font_family.clone());
-                if let Some(lines) = change.counts {
-                    counts = counts
-                        .child(
-                            div()
-                                .text_color(if lines.added == 0 { muted } else { added })
-                                .child(format!("+{}", lines.added)),
-                        )
-                        .child(
-                            div()
-                                .text_color(if lines.removed == 0 { muted } else { removed })
-                                .child(format!("−{}", lines.removed)),
-                        );
-                } else {
-                    counts = counts.text_color(muted).child("—");
-                }
-                Button::new(("changed-file", index))
-                    .child(
-                        content
-                            .child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .gap_1p5()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .child(file_name)
-                                    .children(show_directory.then(|| {
-                                        div()
-                                            .min_w_0()
-                                            .flex_1()
-                                            .truncate()
-                                            .text_xs()
-                                            .text_color(muted)
-                                            .child(directory.to_owned())
-                                    })),
-                            )
-                            .child(
-                                div()
-                                    .flex_shrink_0()
-                                    .text_xs()
-                                    .text_color(color)
-                                    .child(status),
-                            )
-                            .child(counts),
-                    )
-                    .tooltip(format!("{status}{origin} · {path}"))
-                    .selected(self.selected_change() == Some(index))
-                    .disabled(self.worktree.is_scanning())
-                    .on_click(cx.listener(move |view, _, _, cx| view.select(index, cx)))
-            }
-            Row::Folder { path, .. } => {
-                let expanded = !self.sidebar.collapsed.contains(path);
-                let chevron = if expanded {
-                    IconName::ChevronDown
-                } else {
-                    IconName::ChevronRight
-                };
-                let icon = if expanded {
-                    IconName::FolderOpen
-                } else {
-                    IconName::Folder
-                };
-                let folder = path.clone();
-                Button::new(SharedString::from(format!("folder:{path}")))
-                    .child(
-                        content
-                            .child(
-                                Icon::new(chevron)
-                                    .with_size(px(12.))
-                                    .flex_shrink_0()
-                                    .text_color(muted),
-                            )
-                            .child(
-                                Icon::new(icon)
-                                    .with_size(px(14.))
-                                    .flex_shrink_0()
-                                    .text_color(muted),
-                            )
-                            .child(
-                                div()
-                                    .min_w_0()
-                                    .truncate()
-                                    .child(file_parts(path).1.to_owned()),
-                            ),
-                    )
-                    .tooltip(path.clone())
-                    .aria_expanded(expanded)
-                    .on_click(cx.listener(move |review, _, _, cx| {
-                        if !review.sidebar.collapsed.remove(&folder) {
-                            review.sidebar.collapsed.insert(folder.clone());
-                        }
-                        review.sidebar.rebuild(&review.worktree.changes);
-                        cx.notify();
-                    }))
-            }
-        };
-        div()
-            .px_2()
-            .child(button.ghost().small().w_full().h(px(26.)))
+    pub(super) fn toggle_staging_folder(&mut self, path: &str, cx: &mut Context<Self>) {
+        if !self.sidebar.collapsed.remove(path) {
+            self.sidebar.collapsed.insert(path.to_owned());
+        }
+        if let Some(index) = &self.commit.index {
+            self.sidebar.rebuild_index(index);
+        }
+        cx.notify();
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{Change, ChangeKind, ChangesSidebar, Row};
+    use super::{Change, ChangesSidebar, Row};
+    use crate::repository::ChangeKind;
 
     #[test]
     fn groups_changed_paths_and_reveals_the_right_duplicate_name() {
@@ -426,7 +289,8 @@ mod tests {
 
         assert_eq!(sidebar.adjacent_file(1, changes.len(), true), Some(2));
         assert_eq!(sidebar.adjacent_file(2, changes.len(), false), Some(1));
-        sidebar.reveal(2, &changes);
+        sidebar.collapsed.remove("src");
+        sidebar.rebuild(&changes);
         assert!(matches!(
             sidebar.rows[sidebar.position(2).unwrap()],
             Row::File { depth: 2, .. }

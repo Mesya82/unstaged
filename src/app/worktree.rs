@@ -30,7 +30,10 @@ impl Worktree {
 
 impl Review {
     pub(super) fn can_open_folder(&self) -> bool {
-        !self.worktree.is_scanning() && !self.recent.is_removing() && !self.notes.saving()
+        !self.worktree.is_scanning()
+            && !self.commit.is_writing()
+            && !self.recent.is_removing()
+            && !self.notes.saving()
     }
 
     pub(super) fn choose_folder(&mut self, cx: &mut Context<Self>) {
@@ -68,6 +71,7 @@ impl Review {
             return;
         }
         self.revoke_navigation();
+        self.commit = Default::default();
         self.worktree.repo = None;
         self.diff.current = None;
         self.worktree.changes = Arc::default();
@@ -78,7 +82,7 @@ impl Review {
     }
 
     pub(super) fn refresh_worktree(&mut self, cx: &mut Context<Self>) {
-        if self.notes.saving() || self.worktree.is_scanning() {
+        if self.notes.saving() || self.worktree.is_scanning() || self.commit.is_writing() {
             return;
         }
         let Some(repo) = self.worktree.repo.clone() else {
@@ -131,6 +135,7 @@ impl Review {
 
     fn prepare_scan(&mut self) {
         self.branches = Default::default();
+        self.commit.cancel_reads();
         self.diff.cancel_file_load();
         self.worktree.message = None;
         self.worktree.git_failure = None;
@@ -193,7 +198,11 @@ impl Review {
                         view.diff.current = None;
                         view.diff.cache.clear();
                         view.worktree.stale = false;
-                        view.select(selected, cx);
+                        if view.commit.reviewing && !view.worktree.changes.is_empty() {
+                            view.select(selected, cx);
+                        } else {
+                            view.commit.reviewing = false;
+                        }
                         view.reload_notes(cx);
                     }
                     Err(error) => {
@@ -215,6 +224,7 @@ impl Review {
                         .map_or_else(|| error.clone(), |scan| format!("{error}\n{scan}"));
                     view.show_git_error(error, Some(id));
                 }
+                view.reload_commit_index(cx);
                 cx.notify();
             });
         }));
@@ -228,7 +238,7 @@ impl Review {
     pub(super) fn show_git_error(&mut self, error: String, failure: Option<u64>) {
         self.worktree.git_failure = failure;
         self.worktree.stale |= error == OUTDATED;
-        if self.diff.current.is_some() {
+        if self.commit.reviewing && self.diff.current.is_some() {
             self.navigation.message = Some(error);
         } else {
             self.worktree.message = Some(error);

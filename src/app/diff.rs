@@ -106,10 +106,14 @@ impl Review {
                 .view
                 .update(cx, |diff, cx| diff.set_mode(self.diff.mode, cx));
         }
+        if let Some(staged) = &self.commit.diff {
+            staged.update(cx, |diff, cx| diff.set_mode(self.diff.mode, cx));
+        }
         cx.notify();
     }
 
     pub(super) fn select(&mut self, index: usize, cx: &mut Context<Self>) {
+        self.commit.reviewing = true;
         self.select_file(index, None, cx);
     }
 
@@ -179,7 +183,7 @@ impl Review {
         }
         self.diff.clear_hunk_position();
         self.diff.land_on_hunk = land_on_hunk;
-        self.sidebar.reveal(index, &self.worktree.changes);
+        self.reveal_review_file(index);
         self.navigation.clear_destination();
         self.worktree.message = None;
         self.worktree.git_failure = None;
