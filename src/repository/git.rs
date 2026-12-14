@@ -1,8 +1,8 @@
 use super::console::{GitAttempt, GitOutcome, STDERR_LIMIT, stderr_excerpt};
 use super::{Change, ChangeKind, LineCounts, OUTPUT_LIMIT, Repository, Result};
 use std::collections::{HashMap, HashSet};
-use std::io::{self, Read as _};
-use std::process::Command;
+use std::io::{self, Read as _, Write as _};
+use std::process::{Command, Stdio};
 
 pub(super) const DIFF_OPTIONS: &[&str] = &["--no-ext-diff", "--no-textconv", "--no-color"];
 pub(super) const GIT_OPTIONS: &[&str] = &[
@@ -23,13 +23,18 @@ impl Repository {
     }
 
     pub fn patch(&self, change: &Change) -> Result<String> {
+        self.patch_between(change, &[&self.base])
+    }
+
+    pub(super) fn patch_between(&self, change: &Change, comparison: &[&str]) -> Result<String> {
         let mut args = vec!["diff", "--patch", "--unified=50000", "-M"];
         args.extend_from_slice(DIFF_OPTIONS);
         let output = if change.untracked {
             args.extend_from_slice(&["--no-index", "--", "/dev/null", &change.path]);
             self.run(&args, &[0, 1])?
         } else {
-            args.extend_from_slice(&[&self.base, "--", change.baseline_path()]);
+            args.extend_from_slice(comparison);
+            args.extend_from_slice(&["--", change.baseline_path()]);
             if change.baseline_path() != change.path {
                 args.push(&change.path);
             }
@@ -60,11 +65,16 @@ impl Repository {
         accepted_codes: &[i32],
         limit: usize,
     ) -> Result<Vec<u8>> {
-        self.execute_git(args, accepted_codes, limit, false)
+        self.execute_git(args, accepted_codes, limit, None)
     }
 
     pub(super) fn write_git(&self, args: &[&str]) -> Result<()> {
-        self.execute_git(args, &[0], OUTPUT_LIMIT, true).map(|_| ())
+        self.write_git_input(args, "")
+    }
+
+    pub(super) fn write_git_input(&self, args: &[&str], input: &str) -> Result<()> {
+        self.execute_git(args, &[0], OUTPUT_LIMIT, Some(input))
+            .map(|_| ())
     }
 
     fn execute_git(
@@ -72,7 +82,7 @@ impl Repository {
         args: &[&str],
         accepted_codes: &[i32],
         limit: usize,
-        write: bool,
+        input: Option<&str>,
     ) -> Result<Vec<u8>> {
         let description = format!("run Git {}", args[0]);
         let action = self.git_action.clone().unwrap_or_else(|| {
@@ -85,8 +95,7 @@ impl Repository {
         });
         let arguments = [GIT_OPTIONS, args].concat();
         if let Some(wsl) = &self.wsl {
-            let operation = if write { "git_write" } else { "git" };
-            return wsl.run_git(self, operation, &arguments, accepted_codes, limit, &action);
+            return wsl.run_git(self, input, &arguments, accepted_codes, limit, &action);
         }
 
         let attempt = action.start(self, &arguments, false);
@@ -99,7 +108,10 @@ impl Repository {
             .env_remove("GIT_WORK_TREE")
             .env_remove("GIT_COMMON_DIR")
             .env_remove("GIT_INDEX_FILE");
-        capture(command, &description, accepted_codes, limit, write, attempt)
+        if input.is_some_and(|input| !input.is_empty()) {
+            command.stdin(Stdio::piped());
+        }
+        capture(command, &description, accepted_codes, limit, input, attempt)
     }
 }
 
@@ -108,20 +120,27 @@ fn capture(
     action: &str,
     accepted_codes: &[i32],
     limit: usize,
-    write: bool,
+    input: Option<&str>,
     attempt: GitAttempt,
 ) -> Result<Vec<u8>> {
+    let write = input.is_some();
     let mut child = match command.spawn() {
         Ok(child) => child,
         Err(error) => {
             let error = format!("Could not {action}. {error}");
-            attempt.finish(GitOutcome::Failed(error.clone()), 0, false, &[], false);
+            attempt.finish(GitOutcome::Failed(error.clone()), &[], false, &[], false);
             return Err(error);
         }
     };
     let mut stdout = child.stdout.take().expect("piped stdout");
     let mut stderr = child.stderr.take().expect("piped stderr");
     let (mut bytes, read, status, mut stderr) = std::thread::scope(|scope| {
+        if let Some((mut stdin, input)) = child.stdin.take().zip(input) {
+            scope.spawn(move || {
+                // Git can reject the command before reading its message.
+                let _ = stdin.write_all(input.as_bytes());
+            });
+        }
         let stderr = scope.spawn(move || {
             let mut message = Vec::new();
             let _ = stderr
@@ -166,7 +185,7 @@ fn capture(
             let expected = code.is_some_and(|code| accepted_codes.contains(&code));
             attempt.finish(
                 GitOutcome::Exited { code, expected },
-                bytes.len(),
+                &bytes,
                 limited,
                 &stderr,
                 stderr_truncated,
@@ -185,7 +204,7 @@ fn capture(
             );
             attempt.finish(
                 GitOutcome::Failed(detail),
-                bytes.len(),
+                &bytes,
                 limited,
                 &stderr,
                 stderr_truncated,

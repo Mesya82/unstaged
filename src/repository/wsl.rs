@@ -24,15 +24,19 @@ impl Transport {
     pub fn run_git(
         &self,
         repo: &Repository,
-        operation: &str,
+        input: Option<&str>,
         git_args: &[&str],
         accepted_codes: &[i32],
         limit: usize,
         action: &GitAction,
     ) -> Result<Vec<u8>> {
-        let write = operation == "git_write";
+        let write = input.is_some();
+        let operation = if write { "git_write" } else { "git" };
         let blocks = (limit.div_ceil(1024) + 1).to_string();
-        let arguments = [[blocks.as_str()].as_slice(), git_args].concat();
+        let arguments: Vec<_> = std::iter::once(blocks.as_str())
+            .chain(input)
+            .chain(git_args.iter().copied())
+            .collect();
         let mut attempt = None;
         let mut reply = self.run_recorded(repo, operation, &arguments, |event| match event {
             AttemptEvent::Start { retry } => attempt = Some(action.start(repo, git_args, retry)),
@@ -63,9 +67,9 @@ impl Transport {
                         attempt.finish(
                             outcome,
                             if write {
-                                reply.stdout.len().min(limit)
+                                &reply.stdout[..reply.stdout.len().min(limit)]
                             } else {
-                                reply.stdout.len()
+                                &reply.stdout
                             },
                             limited,
                             &reply.stderr,
@@ -73,7 +77,7 @@ impl Transport {
                         );
                     }
                     Err(error) => {
-                        attempt.finish(GitOutcome::Failed(error.clone()), 0, false, &[], false)
+                        attempt.finish(GitOutcome::Failed(error.clone()), &[], false, &[], false)
                     }
                 }
             }
@@ -390,7 +394,7 @@ impl Connection {
             )
         })();
         if write_started && result.is_err() {
-            // Close the request stream and let Git finish before releasing the branch lock.
+            // Close the request stream and let Git finish before releasing the write lock.
             drop(self.input.take());
             if let Some(mut child) = self.child.take() {
                 let _ = child.wait();
@@ -695,7 +699,7 @@ mod tests {
         let action = history.action("Refresh", false);
         let arguments = [super::super::git::GIT_OPTIONS, &["--version"]].concat();
         let output = transport
-            .run_git(&repo, "git", &arguments, &[0], 1024, &action)
+            .run_git(&repo, None, &arguments, &[0], 1024, &action)
             .unwrap();
         assert!(output.starts_with(b"git version "));
         let entries = history.entries();
@@ -713,7 +717,7 @@ mod tests {
         };
         assert!(
             no_retry
-                .run_git(&repo, "git_write", &arguments, &[0], 1024, &action)
+                .run_git(&repo, Some(""), &arguments, &[0], 1024, &action)
                 .is_err()
         );
         let entries = history.entries();
@@ -730,7 +734,7 @@ mod tests {
         fs::rename(&missing.directory, parent.path().join("moved")).unwrap();
         history.clear();
         let error = transport
-            .run_git(&missing, "git", &arguments, &[0, 1], 1024, &action)
+            .run_git(&missing, None, &arguments, &[0, 1], 1024, &action)
             .unwrap_err();
         assert!(error.contains("No such file or directory"));
         let entries = history.entries();
@@ -746,7 +750,7 @@ mod tests {
         let transport = Transport::default();
         assert!(
             transport
-                .run_git(&missing, "git", &arguments, &[0], 1024, &action)
+                .run_git(&missing, None, &arguments, &[0], 1024, &action)
                 .is_err()
         );
         let entries = history.entries();
@@ -793,7 +797,7 @@ eval "$2""#,
             head: Default::default(),
         };
         let error = transport
-            .run_git(&repo, "git", &["--version"], &[0, 127], 1024, &action)
+            .run_git(&repo, None, &["--version"], &[0, 127], 1024, &action)
             .unwrap_err();
         assert!(error.contains("Git is unavailable on the worktree host."));
         let entries = history.entries();
@@ -949,7 +953,7 @@ eval "$2""#,
         assert!(!capped.stderr_truncated);
 
         connection
-            .request(root_path, "git_write", &["2", "add", "--", "large"])
+            .request(root_path, "git_write", &["2", "", "add", "--", "large"])
             .unwrap()
             .checked("stage test blob", &[0])
             .unwrap();
@@ -957,7 +961,14 @@ eval "$2""#,
             .request(
                 root_path,
                 "git_write",
-                &["2", "checkout-index", "--prefix=restored/", "--", "large"],
+                &[
+                    "2",
+                    "",
+                    "checkout-index",
+                    "--prefix=restored/",
+                    "--",
+                    "large",
+                ],
             )
             .unwrap()
             .checked("write test file", &[0])
@@ -968,18 +979,16 @@ eval "$2""#,
         );
 
         for operation in ["git", "git_write"] {
-            let verbose = connection
-                .request(
-                    root_path,
-                    operation,
-                    &[
-                        "5121",
-                        "-c",
-                        "alias.verbose=!printf '%05000d' 0 >&2; exit 1",
-                        "verbose",
-                    ],
-                )
-                .unwrap();
+            let mut args = vec!["5121"];
+            if operation == "git_write" {
+                args.push("");
+            }
+            args.extend_from_slice(&[
+                "-c",
+                "alias.verbose=!printf '%05000d' 0 >&2; exit 1",
+                "verbose",
+            ]);
+            let verbose = connection.request(root_path, operation, &args).unwrap();
             assert_eq!(verbose.code, 1);
             assert_eq!(verbose.stderr.len(), 4096);
             assert!(verbose.stderr_truncated);

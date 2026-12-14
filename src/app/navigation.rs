@@ -368,7 +368,7 @@ impl Review {
             }
             self.remember(file.clone());
             self.diff.current = Some(file);
-            self.sidebar.reveal(index, &self.worktree.changes);
+            self.reveal_review_file(index);
             // shortcut: keep one previous diff, add bounded history if multiple Back steps are needed.
             self.navigation.jump = Some(DiffJump { previous, position });
         } else {
@@ -388,8 +388,7 @@ impl Review {
             && let Some(jump) = self.navigation.jump.take()
         {
             self.diff.mode = jump.previous.view.read(cx).mode();
-            self.sidebar
-                .reveal(jump.previous.index, &self.worktree.changes);
+            self.reveal_review_file(jump.previous.index);
             self.remember(jump.previous.clone());
             self.diff.current = Some(jump.previous);
             self.navigation.message = None;

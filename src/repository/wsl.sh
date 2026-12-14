@@ -35,9 +35,9 @@ run_request() {
             if [[ "$operation" == git_write ]]; then
                 # Bound command output without limiting files Git writes into the worktree.
                 {
-                    git "${arguments[@]:1}" </dev/null 2>&3 |
+                    printf '%s' "${arguments[1]}" | git "${arguments[@]:2}" 2>&3 |
                         bounded_output "$((arguments[0] * 1024))"
-                    exit "${PIPESTATUS[0]}"
+                    exit "${PIPESTATUS[1]}"
                 } 3>&1 1>&4 | bounded_output 4097 >&2
                 return "${PIPESTATUS[0]}"
             fi

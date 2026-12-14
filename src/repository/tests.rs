@@ -23,6 +23,279 @@ fn branch_fixture_git(root: &Path, args: &[&str]) -> String {
 }
 
 #[test]
+fn index_workflow_stages_and_commits_only_the_selected_content() {
+    let fixture = tempfile::tempdir().unwrap();
+    branch_fixture_git(
+        fixture.path(),
+        &["init", "--initial-branch=main", "--template="],
+    );
+    verify_index_workflow(fixture.path(), &fixture.path().join(".git/locks"));
+}
+
+#[cfg(windows)]
+#[test]
+#[ignore = "requires a Windows host with Git in a WSL distro"]
+fn index_workflow_runs_through_wsl() {
+    let distro = std::env::var("UNSTAGED_TEST_WSL_DISTRO").unwrap();
+    let fixture = tempfile::tempdir_in(format!(r"\\wsl.localhost\{distro}\tmp")).unwrap();
+    let (directory, _) = location(fixture.path()).unwrap();
+    let output = Command::new("wsl.exe")
+        .args(["--distribution", &distro, "--cd"])
+        .arg(directory)
+        .args([
+            "--exec",
+            "git",
+            "init",
+            "--initial-branch=main",
+            "--template=",
+        ])
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    let locks = tempfile::tempdir().unwrap();
+    verify_index_workflow(fixture.path(), locks.path());
+}
+
+fn verify_index_workflow(root: &Path, locks: &Path) {
+    let history = GitHistory::default();
+    let (repo, _) = Repository::open(root.to_owned(), None).unwrap();
+    let git = |args: &[&str]| repo.line(args).unwrap();
+    let list = || repo.commit_index().unwrap();
+    let write = |index: &CommitIndex, edit: IndexEdit| {
+        let action = history.action(edit.label(), false);
+        repo.with_git_action(action)
+            .edit_index_with_lock_directory(index, edit, locks)
+    };
+    let file = |index: &CommitIndex, side, path: &str| {
+        index
+            .changes(side)
+            .iter()
+            .find(|change| change.path == path)
+            .unwrap()
+            .clone()
+    };
+    let stage = |index: &CommitIndex, name: &str| {
+        write(
+            index,
+            IndexEdit::Files(
+                IndexSide::Unstaged,
+                vec![file(index, IndexSide::Unstaged, name)],
+            ),
+        )
+        .unwrap()
+    };
+    let unstage = |index: &CommitIndex, name: &str| {
+        write(
+            index,
+            IndexEdit::Files(
+                IndexSide::Staged,
+                vec![file(index, IndexSide::Staged, name)],
+            ),
+        )
+        .unwrap()
+    };
+    git(&["config", "user.name", "Unstaged Test"]);
+    git(&["config", "user.email", "fixture@example.invalid"]);
+    git(&["config", "commit.gpgSign", "false"]);
+    git(&["config", "core.autocrlf", "false"]);
+    git(&["config", "core.hooksPath", ".git/hooks"]);
+    let partial = "file [literal].txt";
+    fs::write(root.join(partial), "baseline\n").unwrap();
+    fs::write(root.join("old.txt"), "renamed content\n").unwrap();
+    fs::write(root.join("delete.txt"), "delete me\n").unwrap();
+    let index = list();
+    assert!(index.head.is_unborn());
+    stage(&index, partial);
+    unstage(&list(), partial);
+    assert_eq!(
+        fs::read_to_string(root.join(partial)).unwrap(),
+        "baseline\n"
+    );
+    let index = list();
+    write(
+        &index,
+        IndexEdit::Files(
+            IndexSide::Unstaged,
+            index.changes(IndexSide::Unstaged).to_vec(),
+        ),
+    )
+    .unwrap();
+    let index = list();
+    assert_eq!(index.changes(IndexSide::Staged).len(), 3);
+    write(
+        &index,
+        IndexEdit::Files(IndexSide::Staged, index.changes(IndexSide::Staged).to_vec()),
+    )
+    .unwrap();
+    let index = list();
+    assert!(index.changes(IndexSide::Staged).is_empty());
+    assert_eq!(index.changes(IndexSide::Unstaged).len(), 3);
+    write(
+        &index,
+        IndexEdit::Files(
+            IndexSide::Unstaged,
+            index.changes(IndexSide::Unstaged).to_vec(),
+        ),
+    )
+    .unwrap();
+    let initial = write(
+        &list(),
+        IndexEdit::Commit("Initial commit\n\nBody line".into()),
+    )
+    .unwrap()
+    .unwrap();
+    assert_eq!(initial, git(&["rev-parse", "HEAD"]));
+    let commit = git(&["show", "-s", "--format=%B", "HEAD"]);
+    assert_eq!(commit.trim_end(), "Initial commit\n\nBody line");
+
+    #[cfg(unix)]
+    {
+        let unusual = "quote\"-backslash\\-newline\n.txt";
+        fs::write(root.join(unusual), "literal path\n").unwrap();
+        stage(&list(), unusual);
+        assert_eq!(git(&["show", &format!(":{unusual}")]), "literal path");
+        unstage(&list(), unusual);
+        assert!(root.join(unusual).is_file());
+        fs::remove_file(root.join(unusual)).unwrap();
+    }
+
+    fs::rename(root.join("old.txt"), root.join("new.txt")).unwrap();
+    git(&["add", "-N", "--", "new.txt"]);
+    let index = list();
+    let rename = file(&index, IndexSide::Unstaged, "new.txt");
+    assert_eq!(
+        rename.kind,
+        ChangeKind::Moved {
+            from: "old.txt".into()
+        }
+    );
+    assert!(
+        repo.index_patch(&index, IndexSide::Unstaged, &rename)
+            .unwrap()
+            .contains("rename from old.txt")
+    );
+    stage(&index, "new.txt");
+    let index = list();
+    assert_eq!(file(&index, IndexSide::Staged, "new.txt").kind, rename.kind);
+    unstage(&index, "new.txt");
+    assert!(list().changes(IndexSide::Staged).is_empty());
+    assert!(root.join("new.txt").exists());
+    assert!(!root.join("old.txt").exists());
+    assert_eq!(git(&["show", ":old.txt"]), "renamed content");
+
+    fs::remove_file(root.join("delete.txt")).unwrap();
+    stage(&list(), "delete.txt");
+    assert_eq!(
+        file(&list(), IndexSide::Staged, "delete.txt").kind,
+        ChangeKind::Removed
+    );
+    unstage(&list(), "delete.txt");
+    assert!(!root.join("delete.txt").exists());
+    assert_eq!(git(&["show", ":delete.txt"]), "delete me");
+    fs::create_dir(root.join("delete.txt")).unwrap();
+    fs::write(root.join("delete.txt/keep.txt"), "keep unstaged\n").unwrap();
+    stage(&list(), "delete.txt");
+    let replaced = list();
+    assert_eq!(replaced.changes(IndexSide::Staged).len(), 1);
+    assert!(file(&replaced, IndexSide::Unstaged, "delete.txt/keep.txt").untracked);
+    unstage(&replaced, "delete.txt");
+    assert!(root.join("delete.txt/keep.txt").exists());
+
+    fs::write(root.join(partial), "staged line\n").unwrap();
+    stage(&list(), partial);
+    fs::write(root.join(partial), "unstaged line\n").unwrap();
+    let index = list();
+    let staged = file(&index, IndexSide::Staged, partial);
+    let unstaged = file(&index, IndexSide::Unstaged, partial);
+    let patch = repo
+        .index_patch(&index, IndexSide::Staged, &staged)
+        .unwrap();
+    assert!(patch.contains("-baseline\n+staged line\n") && !patch.contains("unstaged line"));
+    let patch = repo
+        .index_patch(&index, IndexSide::Unstaged, &unstaged)
+        .unwrap();
+    assert!(patch.contains("-staged line\n+unstaged line\n") && !patch.contains("baseline"));
+    git(&["add", "--", "new.txt"]);
+    assert!(
+        write(&index, IndexEdit::Commit("Stale index".into()))
+            .unwrap_err()
+            .contains("index changed")
+    );
+    unstage(&list(), "new.txt");
+
+    let hooks = root.join(".git/hooks");
+    fs::create_dir_all(&hooks).unwrap();
+    let hook = hooks.join("pre-commit");
+    fs::write(
+        &hook,
+        "#!/bin/sh\nprintf 'hook stdout\\n'\nprintf 'hook stderr\\n' >&2\nexit 1\n",
+    )
+    .unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        fs::set_permissions(&hook, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    #[cfg(windows)]
+    if repo.distro.is_some() {
+        assert!(
+            repo.command("chmod")
+                .args(["+x", ".git/hooks/pre-commit"])
+                .status()
+                .unwrap()
+                .success()
+        );
+    }
+    let index = list();
+    let message = "Commit index only\n\nKeep working edits";
+    assert!(write(&index, IndexEdit::Commit(message.into())).is_err());
+    assert_eq!(git(&["rev-parse", "HEAD"]), initial);
+    let failure = history
+        .entries()
+        .into_iter()
+        .rev()
+        .find(|entry| entry.failed())
+        .unwrap()
+        .transcript();
+    assert!(
+        failure.contains("hook stdout") && failure.contains("hook stderr"),
+        "{failure}"
+    );
+    assert!(failure.contains("Exit 1") && !failure.contains(message));
+    fs::remove_file(hook).unwrap();
+
+    git(&["config", "commit.gpgSign", "true"]);
+    git(&["config", "gpg.format", "openpgp"]);
+    git(&[
+        "config",
+        "gpg.openpgp.program",
+        "unstaged-fixture-missing-gpg",
+    ]);
+    let signing_error = write(&list(), IndexEdit::Commit(message.into())).unwrap_err();
+    assert!(signing_error.contains("sign"), "{signing_error}");
+    assert_eq!(git(&["rev-parse", "HEAD"]), initial);
+    git(&["config", "commit.gpgSign", "false"]);
+
+    let oid = write(&list(), IndexEdit::Commit(message.into()))
+        .unwrap()
+        .unwrap();
+    assert_ne!(oid, initial);
+    assert_eq!(git(&["rev-parse", "HEAD"]), oid);
+    assert_eq!(git(&["show", &format!("HEAD:{partial}")]), "staged line");
+    assert_eq!(
+        fs::read_to_string(root.join(partial)).unwrap(),
+        "unstaged line\n"
+    );
+    assert!(list().changes(IndexSide::Staged).is_empty());
+    assert_eq!(
+        file(&list(), IndexSide::Unstaged, partial).kind,
+        ChangeKind::Modified
+    );
+    let (_, changes) = repo.refresh().unwrap();
+    assert!(changes.iter().any(|change| change.path == partial));
+}
+
+#[test]
 fn branch_writes_preserve_local_edits_and_use_git_deletion_checks() {
     let fixture = tempfile::tempdir().unwrap();
     let root = fixture.path().join("main");

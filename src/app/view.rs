@@ -57,7 +57,11 @@ impl Render for Review {
                     } else {
                         "Refresh"
                     })
-                    .disabled(self.worktree.is_scanning() || self.notes.saving())
+                    .disabled(
+                        self.worktree.is_scanning()
+                            || self.notes.saving()
+                            || self.commit.is_writing(),
+                    )
                     .on_click(cx.listener(|view, _, _, cx| view.refresh_worktree(cx)))
             }))
             .children(self.worktree.repo.iter().map(|repo| {
@@ -88,8 +92,43 @@ impl Render for Review {
                     .when(compact_header, |button| button.small())
             }));
 
+        let worktree = self.worktree_view(window, narrow_review, compact_toolbar, cx);
+        div()
+            .size_full()
+            .flex()
+            .flex_col()
+            .bg(theme.background)
+            .text_color(theme.foreground)
+            .child(header)
+            .child(
+                div()
+                    .relative()
+                    .flex()
+                    .flex_1()
+                    .min_h_0()
+                    .child(worktree)
+                    .children(
+                        self.show_review_panel()
+                            .then(|| self.review_panel(narrow_review, cx)),
+                    ),
+            )
+            .child(self.git_console_view(window, cx))
+    }
+}
+
+impl Review {
+    fn worktree_view(
+        &self,
+        window: &Window,
+        narrow_review: bool,
+        compact_toolbar: bool,
+        cx: &Context<Self>,
+    ) -> AnyElement {
+        let theme = cx.theme();
         let diff = if self.worktree.repo.is_none() {
             self.recent_folders_view(cx).into_any_element()
+        } else if !self.commit.reviewing {
+            self.staging_diff(cx).into_any_element()
         } else if let Some(source) = &self.navigation.source {
             let location = format!(
                 "{} · Line {}",
@@ -220,6 +259,7 @@ impl Render for Review {
                                 .text_color(theme.muted_foreground)
                                 .child("HEAD → Working tree"),
                         )
+                        .child(self.index_diff_button(cx))
                         .child(self.file_comment_button(current, compact_toolbar, cx))
                         .child(
                             Button::new("previous-hunk")
@@ -323,13 +363,15 @@ impl Render for Review {
                         .flex_col()
                         .items_center()
                         .child(message.to_owned())
+                        .children(self.commit.reviewing.then(|| self.index_diff_button(cx)))
                         .children(self.git_failure_link(cx)),
                 )
                 .into_any_element()
         };
 
         let diff = div().size_full().min_w_0().min_h_0().child(diff);
-        let worktree = if let Some(sidebar) = self.changes_sidebar(cx) {
+        if let Some(sidebar) = self.changes_sidebar(window, cx) {
+            let window_width = window.viewport_size().width;
             let available = if self.show_review_panel() && !narrow_review {
                 window_width - px(332.)
             } else {
@@ -359,27 +401,15 @@ impl Render for Review {
                 .min_h_0()
                 .child(diff)
                 .into_any_element()
-        };
+        }
+    }
 
-        div()
-            .size_full()
-            .flex()
-            .flex_col()
-            .bg(theme.background)
-            .text_color(theme.foreground)
-            .child(header)
-            .child(
-                div()
-                    .relative()
-                    .flex()
-                    .flex_1()
-                    .min_h_0()
-                    .child(worktree)
-                    .children(
-                        self.show_review_panel()
-                            .then(|| self.review_panel(narrow_review, cx)),
-                    ),
-            )
-            .child(self.git_console_view(window, cx))
+    fn index_diff_button(&self, cx: &Context<Self>) -> Button {
+        Button::new("back-to-index-diff")
+            .ghost()
+            .small()
+            .label("Index diff")
+            .tooltip("Show staged or unstaged changes")
+            .on_click(cx.listener(|view, _, _, cx| view.show_index_diff(cx)))
     }
 }

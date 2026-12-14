@@ -27,12 +27,12 @@ The preview focuses on reviewing changes and handing feedback to coding agents. 
 
 | View | Behavior |
 | --- | --- |
-| Changes | Net tracked comparison from HEAD to the working tree plus non-ignored untracked files. Both sidebar views show file status and added and removed line counts when available. A staged edit reversed in the worktree has no net diff. An unborn branch compares against an empty baseline. |
+| Changes | One sidebar shows Staged (HEAD to index) and Unstaged (index to working tree, including untracked files). The header counts files changed against HEAD. Each file row shows added and removed lines for its comparison when available. Stage or unstage a file, a Ctrl-click or Shift-click selection within a section, or all eligible files in a section. **Review file** compares HEAD to the working tree for comments and navigation. The footer commits the existing index. A failed write opens Git Console. |
 | History | Load recent commits for the current or selected local ref in pages, with parent edges and ref labels. Select a commit to see message, author, date, hash and changed files. Compare against its first parent by default, select another parent for a merge, and use an empty baseline for a root commit. |
 | File history | Open the selected path's history from Changes or History. Follow renames where Git identifies them for that path. Open a historical diff without switching branches. |
 | Special entries | Show add, modify, delete, rename, mode change, conflict, symlink, and submodule metadata. Show a clear summary for binary, oversized, or unavailable content. A conflict is labeled as such even when some text is viewable. |
 
-Use the current Git worktree as the review boundary. Pre-existing edits appear alongside agent edits. Reviewing changes preserves the worktree, index, and refs and keeps review comments in local app data. The branch label opens one searchable picker for local and fetched remote branches. Editing, staging, pushing, merge resolution, arbitrary branch comparisons, and agent orchestration are outside this release. [Branch picker behavior](git-workflows.md#1-local-branches)
+Use the current Git worktree as the review boundary. Pre-existing edits appear alongside agent edits. Reviewing changes preserves the worktree, index, and refs and keeps review comments in local app data. The branch label opens one searchable picker for local and fetched remote branches. Editing files, pushing, merge resolution, arbitrary branch comparisons, and agent orchestration are outside this release. [Branch picker behavior](git-workflows.md#1-local-branches) · [Stage and commit behavior](git-workflows.md#2-stage-commit-and-push)
 
 ## Git Console
 
