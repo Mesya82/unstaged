@@ -42,7 +42,7 @@ run_request() {
                 return "${PIPESTATUS[0]}"
             fi
             # Limit temporary files even if Git or a filter generates unexpectedly large output.
-            (set +o posix; ulimit -f "${arguments[0]}" && timeout --kill-after=1s 30s git "${arguments[@]:1}" </dev/null)
+            (set +o posix; ulimit -f "${arguments[0]}" && GIT_ALLOW_PROTOCOL= timeout --kill-after=1s 30s git "${arguments[@]:1}" </dev/null)
             ;;
         untracked_source)
             if [[ -L "${arguments[0]}" ]]; then

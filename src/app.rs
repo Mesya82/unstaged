@@ -6,6 +6,7 @@ mod diff;
 mod git_console;
 mod language_settings;
 mod navigation;
+mod push;
 mod recent_folders;
 mod view;
 mod worktree;
@@ -25,6 +26,7 @@ use self::{
     git_console::GitConsole,
     language_settings::LanguageSettings,
     navigation::Navigation,
+    push::PushView,
     recent_folders::RecentFolders,
     worktree::{Worktree, WorktreeScan},
 };
@@ -43,6 +45,7 @@ struct Review {
     git_console: GitConsole,
     branches: BranchPicker,
     commit: CommitView,
+    push: PushView,
 }
 
 impl Review {

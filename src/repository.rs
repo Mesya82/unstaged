@@ -9,6 +9,7 @@ mod commit;
 mod console;
 mod git;
 mod host;
+mod push;
 mod source;
 mod wsl;
 
@@ -54,6 +55,7 @@ impl Change {
 pub(crate) use branches::{BranchCatalog, BranchHead, BranchOperation, LocalBranch};
 pub(crate) use commit::{CommitIndex, IndexEdit, IndexSide};
 pub(crate) use console::{GitAction, GitHistory};
+pub(crate) use push::{OutgoingCommit, PushChanges, PushPreview};
 pub use source::FileRevision;
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]

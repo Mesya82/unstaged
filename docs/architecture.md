@@ -12,6 +12,7 @@ The parent file names the capability and exposes its caller-facing operations. C
 | [`app/worktree.rs`](../src/app/worktree.rs) | Open and refresh tasks, published repository and change list, change notification |
 | [`app/branches.rs`](../src/app/branches.rs), [`repository/branches.rs`](../src/repository/branches.rs) | Branch picker and confirmation, Git ref and worktree lookup, guarded branch writes |
 | [`app/commit.rs`](../src/app/commit.rs), [`repository/commit.rs`](../src/repository/commit.rs) | Staging list and commit footer, staged and unstaged comparisons, guarded index writes, commit message and result |
+| [`app/push.rs`](../src/app/push.rs), [`repository/push.rs`](../src/repository/push.rs) | Push preview, local commit and diff reads, destination validation, and guarded non-force push |
 | [`app/recent_folders.rs`](../src/app/recent_folders.rs), [`app/recent_folders/store.rs`](../src/app/recent_folders/store.rs) | Start screen and persisted worktree shortcuts |
 | [`app/diff.rs`](../src/app/diff.rs) | Selection, diff preparation, split/unified mode, prefetch and cache, GPUI diff snapshots |
 | [`app/git_console.rs`](../src/app/git_console.rs) | Console visibility, command grouping and selection, clipboard, and failure links |
@@ -71,6 +72,8 @@ The WSL bridge keeps one shared connection per repository. The embedded helper w
 The window creates a Git action for open, refresh, explicit diff loads, and diff prefetch. Native Git and the WSL transport record each attempt under that action, including a separate entry if the WSL helper retries. The bridge response also reports whether stderr was capped. The console retains summaries and redacted stderr while parsers consume raw stdout. The panel reads the session history only while open.
 
 Git writes run on the repository host under a per-user lock keyed by the common Git directory and distro. Git checks the current index and worktree during a switch. The Changes sidebar groups Staged and Unstaged files. Review file opens the selected path’s net diff against HEAD for notes and navigation. Bulk staging uses literal path lists over stdin and refreshes the index after success or failure. Each index write checks the branch tip and staged snapshot, then uses Git to stage paths, restore index entries from the baseline, or commit the index. The commit message travels over stdin. Git Console retains bounded, redacted excerpts of commit stdout and stderr. WSL writes wait for Git to finish, including when output reaches its cap. If the WSL bridge loses a write reply, it waits for the helper to exit and treats the result as uncertain. The app rescans after success or failure and reconciles the per-worktree review draft against Changes.
+
+Push preview reads the configured destination and cached tracking refs on the repository host. It pages commits and loads files and patches on selection. A confirmed push rechecks the source tip, the effective push URL, and the known destination under the write lock. Git receives a single branch refspec, with hooks and credential helpers inherited from the worktree host. Git Console keeps bounded, redacted output from the push.
 
 ## Language packs, syntax, and navigation
 

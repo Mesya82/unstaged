@@ -23,6 +23,212 @@ fn branch_fixture_git(root: &Path, args: &[&str]) -> String {
 }
 
 #[test]
+fn push_workflow_previews_publishes_and_preserves_a_rejected_commit() {
+    let fixture = tempfile::tempdir().unwrap();
+    let root = fixture.path().join("worktree");
+    fs::create_dir(&root).unwrap();
+    branch_fixture_git(&root, &["init", "--initial-branch=main", "--template="]);
+    verify_push_workflow(fixture.path());
+}
+
+#[cfg(windows)]
+#[test]
+#[ignore = "requires a Windows host with Git in a WSL distro"]
+fn push_workflow_runs_through_wsl() {
+    let distro = std::env::var("UNSTAGED_TEST_WSL_DISTRO").unwrap();
+    let fixture = tempfile::tempdir_in(format!(r"\\wsl.localhost\{distro}\tmp")).unwrap();
+    let root = fixture.path().join("worktree");
+    fs::create_dir(&root).unwrap();
+    let (directory, _) = location(&root).unwrap();
+    let output = Command::new("wsl.exe")
+        .args(["--distribution", &distro, "--cd"])
+        .arg(directory)
+        .args([
+            "--exec",
+            "git",
+            "init",
+            "--initial-branch=main",
+            "--template=",
+        ])
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    verify_push_workflow(fixture.path());
+}
+
+fn verify_push_workflow(fixture: &Path) {
+    let root = fixture.join("worktree");
+    let locks = tempfile::tempdir().unwrap();
+    let history = GitHistory::default();
+    let (repo, _) = Repository::open(root.clone(), None).unwrap();
+    let write = |repo: &Repository, args: &[&str]| repo.write_git(args).unwrap();
+    let read = |repo: &Repository, args: &[&str]| repo.line(args).unwrap();
+    let commit = |repo: &Repository, path: &str, message: &str| {
+        write(repo, &["add", "--", path]);
+        write(
+            repo,
+            &[
+                "-c",
+                "user.name=Push Fixture",
+                "-c",
+                "user.email=push@example.test",
+                "-c",
+                "commit.gpgSign=false",
+                "commit",
+                "-m",
+                message,
+            ],
+        );
+    };
+    let push = |preview: &PushPreview, upstream| {
+        let action = history.action("Push branch", false);
+        repo.with_git_action(action)
+            .push_with_lock_directory(preview, upstream, locks.path())
+    };
+    let remote_tip = || {
+        read(
+            &repo,
+            &[
+                "--git-dir=../remote.git",
+                "rev-parse",
+                "refs/heads/reviewed",
+            ],
+        )
+    };
+
+    write(&repo, &["init", "--bare", "--template=", "../remote.git"]);
+    write(&repo, &["remote", "add", "origin", "../remote.git"]);
+    fs::write(root.join("story.txt"), "First draft\n").unwrap();
+    commit(&repo, "story.txt", "Start the story");
+    let setup = repo.push_setup().unwrap();
+    assert_eq!(setup.branch, "main");
+    assert_eq!(setup.remotes[setup.remote], "origin");
+    assert_eq!(setup.destination, "main");
+    assert!(setup.set_upstream);
+    assert!(repo.push_preview("main", "origin", "bad..ref").is_err());
+    let first = repo.push_preview("main", "origin", "reviewed").unwrap();
+    assert!(first.can_push(true));
+    assert!(!first.destination_known());
+    let commits = repo.outgoing_commits(&first, 0).unwrap();
+    assert_eq!(first.count, 1);
+    assert_eq!(commits.len(), 1);
+    assert_eq!(commits[0].subject, "Start the story");
+    let changes = repo.push_changes(&first, Some(&commits[0])).unwrap();
+    assert_eq!(changes.files[0].kind, ChangeKind::Added);
+    assert!(
+        repo.push_patch(&changes, &changes.files[0])
+            .unwrap()
+            .contains("+First draft")
+    );
+    assert!(
+        repo.line(&[
+            "--git-dir=../remote.git",
+            "rev-parse",
+            "--verify",
+            "refs/heads/reviewed"
+        ])
+        .is_err()
+    );
+
+    let hook = root.join(".git/hooks/pre-push");
+    fs::create_dir_all(hook.parent().unwrap()).unwrap();
+    fs::write(
+        &hook,
+        "#!/bin/sh\necho 'local pre-push hook ran' >&2\nexit 0\n",
+    )
+    .unwrap();
+    if cfg!(unix) || repo.distro.is_some() {
+        let output = repo
+            .command("chmod")
+            .args(["+x", ".git/hooks/pre-push"])
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+    }
+    push(&first, true).unwrap();
+    let first_tip = remote_tip();
+    assert_eq!(first_tip, commits[0].id);
+    assert_eq!(
+        read(&repo, &["rev-parse", "--symbolic-full-name", "@{upstream}"]),
+        "refs/remotes/origin/reviewed"
+    );
+    let setup = repo.push_setup().unwrap();
+    assert_eq!(setup.destination, "reviewed");
+    assert!(!setup.set_upstream);
+    let after_push = repo.push_preview("main", "origin", "reviewed").unwrap();
+    assert!(after_push.destination_known());
+    assert_eq!(after_push.count, 0);
+    assert!(repo.outgoing_commits(&after_push, 0).unwrap().is_empty());
+    assert!(!after_push.can_push(false));
+    write(&repo, &["branch", "--unset-upstream"]);
+    assert!(repo.push_setup().unwrap().set_upstream);
+    push(&after_push, true).unwrap();
+    assert_eq!(repo.push_setup().unwrap().destination, "reviewed");
+    let published = repo.push_preview("main", "origin", "another").unwrap();
+    assert_eq!(published.count, 0);
+    assert!(published.can_push(false));
+    let log = history
+        .entries()
+        .into_iter()
+        .map(|entry| {
+            let mut text = String::new();
+            entry.write_log(&mut text);
+            text
+        })
+        .collect::<String>();
+    assert!(log.contains("local pre-push hook ran"));
+    assert!(log.contains("[new branch]"));
+
+    fs::write(root.join("story.txt"), "First draft\nSecond line\n").unwrap();
+    commit(&repo, "story.txt", "Expand the story");
+    fs::write(root.join("notes.txt"), "Review notes\n").unwrap();
+    commit(&repo, "notes.txt", "Add notes");
+    assert!(push(&first, false).unwrap_err().contains("changed"));
+    let preview = repo.push_preview("main", "origin", "reviewed").unwrap();
+    assert_eq!(preview.count, 2);
+    let commits = repo.outgoing_commits(&preview, 0).unwrap();
+    assert_eq!(commits[0].subject, "Add notes");
+    assert_eq!(repo.push_changes(&preview, None).unwrap().files.len(), 2);
+    let saved_head = read(&repo, &["rev-parse", "HEAD"]);
+    let changes = repo.push_changes(&preview, Some(&commits[1])).unwrap();
+    assert_eq!(changes.files[0].path, "story.txt");
+    assert!(
+        repo.push_patch(&changes, &changes.files[0])
+            .unwrap()
+            .contains("+Second line")
+    );
+
+    write(
+        &repo,
+        &["clone", "--branch", "reviewed", "../remote.git", "../peer"],
+    );
+    let peer = fixture.join("peer");
+    let (peer_repo, _) = Repository::open(peer.clone(), None).unwrap();
+    fs::write(peer.join("peer.txt"), "Remote commit\n").unwrap();
+    commit(&peer_repo, "peer.txt", "Advance the remote");
+    write(&peer_repo, &["push", "origin", "reviewed"]);
+    let advanced = remote_tip();
+    assert_ne!(advanced, first_tip);
+    assert!(push(&preview, false).is_err());
+    assert_eq!(remote_tip(), advanced);
+    assert_eq!(read(&repo, &["rev-parse", "HEAD"]), saved_head);
+    assert_eq!(
+        fs::read_to_string(root.join("notes.txt")).unwrap(),
+        "Review notes\n"
+    );
+    assert!(history.entries().iter().any(|entry| {
+        let mut log = String::new();
+        entry.write_log(&mut log);
+        entry.failed() && log.contains("[rejected]")
+    }));
+    write(&repo, &["fetch", "origin"]);
+    let diverged = repo.push_preview("main", "origin", "reviewed").unwrap();
+    assert_eq!(diverged.behind, 1);
+    assert_eq!(diverged.count, 2);
+    assert!(!diverged.can_push(true));
+}
+
+#[test]
 fn index_workflow_stages_and_commits_only_the_selected_content() {
     let fixture = tempfile::tempdir().unwrap();
     branch_fixture_git(

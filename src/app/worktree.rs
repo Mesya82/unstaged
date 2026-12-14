@@ -32,6 +32,7 @@ impl Review {
     pub(super) fn can_open_folder(&self) -> bool {
         !self.worktree.is_scanning()
             && !self.commit.is_writing()
+            && !self.push.is_writing()
             && !self.recent.is_removing()
             && !self.notes.saving()
     }
@@ -82,7 +83,11 @@ impl Review {
     }
 
     pub(super) fn refresh_worktree(&mut self, cx: &mut Context<Self>) {
-        if self.notes.saving() || self.worktree.is_scanning() || self.commit.is_writing() {
+        if self.notes.saving()
+            || self.worktree.is_scanning()
+            || self.commit.is_writing()
+            || self.push.is_writing()
+        {
             return;
         }
         let Some(repo) = self.worktree.repo.clone() else {

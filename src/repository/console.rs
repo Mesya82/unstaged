@@ -88,6 +88,18 @@ pub(crate) struct GitAction {
 }
 
 impl GitAction {
+    pub(crate) fn last_attempt_id(&self) -> Option<u64> {
+        self.history
+            .0
+            .lock()
+            .unwrap()
+            .entries
+            .iter()
+            .rev()
+            .find(|entry| entry.action_id == self.id)
+            .map(|entry| entry.id)
+    }
+
     pub(crate) fn failure_id(&self) -> Option<u64> {
         self.history
             .0
@@ -146,7 +158,7 @@ impl GitAction {
             history: self.history.clone(),
             id,
             started,
-            show_stdout: subcommand == Some("commit"),
+            show_stdout: matches!(subcommand, Some("commit" | "push")),
         }
     }
 

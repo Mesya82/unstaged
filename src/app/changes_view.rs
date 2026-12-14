@@ -166,7 +166,14 @@ impl Review {
                         .gap_1()
                         .border_b_1()
                         .border_color(theme.border)
-                        .child(self.branch_button(repo, cx))
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap_1()
+                                .child(div().flex_1().min_w_0().child(self.branch_button(repo, cx)))
+                                .child(self.push_button(cx)),
+                        )
                         .child(
                             div()
                                 .flex()
