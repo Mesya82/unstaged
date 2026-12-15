@@ -40,6 +40,7 @@ assets::icon_assets!(
     [
         AppWindow,
         ArrowDownToLine,
+        ArrowUpFromLine,
         CircleDot,
         CloudDownload,
         GitBranch

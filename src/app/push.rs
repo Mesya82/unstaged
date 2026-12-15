@@ -1,10 +1,8 @@
 use std::{sync::Arc, time::Duration};
 
 use gpui_kit::{
-    base::Disableable as _,
     component::{
-        IndexPath, Sizable as _, WindowExt,
-        button::Button,
+        IndexPath, WindowExt,
         dialog::{DialogEntrance, DialogId},
         diff::{DiffFile, DiffMode, DiffState},
         input::{InputEvent, InputState},
@@ -35,6 +33,8 @@ pub(super) struct PushView {
     preview: Option<Arc<PushPreview>>,
     commits: Vec<Arc<OutgoingCommit>>,
     commit: Option<usize>,
+    commit_scroll: UniformListScrollHandle,
+    viewport: Size<Pixels>,
     changes: Option<Arc<PushChanges>>,
     file: usize,
     diff: Option<Entity<DiffState>>,
@@ -76,15 +76,7 @@ impl PushView {
 }
 
 impl Review {
-    pub(super) fn push_button(&self, cx: &Context<Self>) -> Button {
-        Button::new("open-push")
-            .label("Push…")
-            .small()
-            .disabled(!self.can_open_folder())
-            .on_click(cx.listener(|view, _, window, cx| view.open_push(window, cx)))
-    }
-
-    fn open_push(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn open_push(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(repo) = self
             .worktree
             .repo
@@ -216,6 +208,7 @@ impl Review {
         self.push.preview = None;
         self.push.commits.clear();
         self.push.commit = None;
+        self.push.commit_scroll = UniformListScrollHandle::default();
         self.push.clear_files();
         self.push.error = None;
         self.push.destination_error = None;

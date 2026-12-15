@@ -25,6 +25,16 @@ impl Review {
             return self.push_setup_status(cx);
         }
         let viewport = window.viewport_size();
+        if self.push.viewport != viewport {
+            self.push.viewport = viewport;
+            let row = self
+                .push
+                .commit
+                .map_or(0, |index| index + usize::from(self.push.has_net_diff()));
+            self.push
+                .commit_scroll
+                .scroll_to_item(row, ScrollStrategy::Nearest);
+        }
         let compact = viewport.width < px(760.);
         let show_console = self.git_console.open && self.push.attempt.is_some();
         let console_in_workspace = show_console && viewport.height < px(550.);
@@ -44,7 +54,7 @@ impl Review {
                 Some("No outgoing commits.")
             }
             Some(preview) if preview.count == 0 && preview.destination_known() => {
-                Some("The fetched destination already has this branch’s commits.")
+                Some("No outgoing commits. The fetched destination is up to date.")
             }
             Some(preview) if preview.count == 0 => Some(
                 "The fetched refs already contain this branch’s commits. You can still publish the branch.",
@@ -72,13 +82,38 @@ impl Review {
                 .child(self.push_diff(compact, cx))
         };
 
+        let theme = cx.theme();
+        let preview = self.push.preview.as_ref();
+        let behind = preview.map_or(0, |preview| preview.behind);
+        let height =
+            if !show_console && preview.is_some_and(|p| p.count == 0 && p.destination_known()) {
+                px(200.)
+            } else {
+                (viewport.height - px(102.)).clamp(px(230.), px(790.))
+            };
         let mut content = div()
             .flex()
             .flex_col()
             .gap_2()
-            .h((viewport.height - px(102.)).clamp(px(230.), px(790.)))
+            .h(height)
             .min_w_0()
             .child(self.push_destination(cx))
+            .when(behind > 0, |panel| {
+                panel.child(
+                    div()
+                        .flex_shrink_0()
+                        .rounded(theme.radius)
+                        .bg(theme.warning.opacity(0.14))
+                        .px_2()
+                        .py_1()
+                        .text_xs()
+                        .font_semibold()
+                        .child(format!(
+                            "Push blocked · Integrate {behind} remote commit{} before pushing.",
+                            if behind == 1 { "" } else { "s" }
+                        )),
+                )
+            })
             .child(workspace);
         if show_console && !console_in_workspace {
             content = content.child(self.git_console_panel(window, cx, Some(px(110.))));
@@ -122,46 +157,42 @@ impl Review {
         } else {
             (String::new(), theme.muted_foreground)
         };
-        let label = |text| {
-            div()
-                .text_xs()
-                .pb_1()
-                .text_color(theme.muted_foreground)
-                .child(text)
-        };
         let tooltip = detail.clone();
-        let source = div().flex_1().min_w_0().child(label("Local branch")).child(
-            div()
-                .id("push-source")
-                .h(px(24.))
-                .content_center()
-                .truncate()
-                .text_sm()
-                .font_semibold()
-                .tooltip({
-                    let branch = push.branch.clone();
-                    move |window, cx| Tooltip::new(branch.clone()).build(window, cx)
-                })
-                .child(push.branch.clone()),
-        );
-        let remote = div().flex_1().min_w_0().child(label("Remote")).child(
+        let source = div()
+            .flex_1()
+            .min_w_0()
+            .flex()
+            .items_center()
+            .gap_1()
+            .child(Icon::new(gpui_kit::assets::IconName::GitBranch).small())
+            .child(
+                div()
+                    .id("push-source")
+                    .min_w_0()
+                    .h(px(24.))
+                    .content_center()
+                    .truncate()
+                    .text_sm()
+                    .font_semibold()
+                    .tooltip({
+                        let branch = format!("Local branch · {}", push.branch);
+                        move |window, cx| Tooltip::new(branch.clone()).build(window, cx)
+                    })
+                    .child(push.branch.clone()),
+            );
+        let remote = div().flex_1().min_w_0().child(
             Select::new(&inputs.remote)
                 .small()
                 .disabled(locked)
                 .placeholder("Select remote")
                 .accessibility_label("Push remote"),
         );
-        let destination = div()
-            .flex_1()
-            .flex_grow(1.7)
-            .min_w_0()
-            .child(label("Destination branch"))
-            .child(
-                Input::new(&inputs.destination)
-                    .small()
-                    .disabled(locked)
-                    .aria_label("Push destination branch"),
-            );
+        let destination = div().flex_1().flex_grow(1.7).min_w_0().child(
+            Input::new(&inputs.destination)
+                .small()
+                .disabled(locked)
+                .aria_label("Push destination branch"),
+        );
         div()
             .flex_shrink_0()
             .flex()
@@ -171,7 +202,7 @@ impl Review {
             .child(
                 Icon::new(IconName::ArrowRight)
                     .small()
-                    .mt_7()
+                    .mt_1()
                     .text_color(theme.muted_foreground),
             )
             .child(
@@ -242,6 +273,7 @@ impl Review {
                             .collect::<Vec<_>>()
                     }),
                 )
+                .track_scroll(&push.commit_scroll)
                 .flex_1()
                 .min_h_0()
                 .into_any_element()
@@ -544,6 +576,17 @@ impl Review {
         let push = &self.push;
         let theme = cx.theme();
         let busy = push.is_writing();
+        let action = match push.preview.as_deref() {
+            _ if busy => "Pushing…".to_owned(),
+            Some(preview) if preview.destination_known() && preview.count > 0 => {
+                format!(
+                    "Push {} commit{}",
+                    preview.count,
+                    if preview.count == 1 { "" } else { "s" }
+                )
+            }
+            _ => "Push".to_owned(),
+        };
         let mut footer = div().flex_shrink_0().flex().flex_col().gap_1p5().min_w_0();
         let status = if let Some(error) = &push.error {
             let summary = error.lines().next().unwrap_or(error);
@@ -569,22 +612,8 @@ impl Review {
                     ),
                     theme.success,
                 ))
-            } else if preview.behind > 0 {
-                Some((
-                    format!(
-                        "The fetched destination has {} commit{} missing locally. Integrate the remote changes before pushing.",
-                        preview.behind,
-                        if preview.behind == 1 { "" } else { "s" },
-                    ),
-                    theme.warning,
-                ))
             } else if !preview.destination_known() {
                 Some(("Destination history is unavailable locally. Git will check the remote before updating it.".into(), theme.muted_foreground))
-            } else if preview.count > 0 {
-                Some((
-                    "Preview based on the last fetched destination.".into(),
-                    theme.muted_foreground,
-                ))
             } else {
                 None
             }
@@ -623,6 +652,7 @@ impl Review {
                         .small()
                         .ghost()
                         .label("Refresh preview")
+                        .tooltip("Refresh from the last fetch. This does not contact the remote.")
                         .disabled(busy || push.loading.is_some())
                         .on_click(
                             cx.listener(|review, _, _, cx| review.load_push_preview(false, cx)),
@@ -652,7 +682,7 @@ impl Review {
                             Button::new("confirm-push")
                                 .primary()
                                 .small()
-                                .label(if busy { "Pushing…" } else { "Push" })
+                                .label(action)
                                 .disabled(
                                     busy || !push
                                         .preview

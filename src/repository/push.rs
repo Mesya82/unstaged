@@ -91,17 +91,7 @@ impl Repository {
             &reference,
         ])?;
         let (upstream_remote, upstream_branch) = upstream.split_once('\0').unwrap_or_default();
-        let preferred = [
-            self.push_config(&format!("branch.{branch}.pushRemote"))?,
-            self.push_config("remote.pushDefault")?,
-            vec![upstream_remote.to_owned()],
-            vec!["origin".into()],
-        ];
-        let remote = preferred
-            .iter()
-            .flat_map(|names| names.last())
-            .find_map(|name| remotes.iter().position(|remote| remote == name))
-            .unwrap_or(0);
+        let remote = self.push_remote_index(&branch, &remotes, upstream_remote)?;
         let destination = if remotes[remote] == upstream_remote {
             upstream_branch.strip_prefix(HEADS).unwrap_or(&branch)
         } else {
@@ -115,6 +105,45 @@ impl Repository {
             destination,
             set_upstream: upstream_branch.is_empty(),
         })
+    }
+
+    pub(super) fn push_remote_index(
+        &self,
+        branch: &str,
+        remotes: &[String],
+        upstream_remote: &str,
+    ) -> Result<usize> {
+        let preferred = [
+            self.push_config(&format!("branch.{branch}.pushRemote"))?,
+            self.push_config("remote.pushDefault")?,
+            vec![upstream_remote.to_owned()],
+            vec!["origin".into()],
+        ];
+        Ok(preferred
+            .iter()
+            .flat_map(|names| names.last())
+            .find_map(|name| remotes.iter().position(|remote| remote == name))
+            .unwrap_or(0))
+    }
+
+    pub(super) fn push_url(&self, remote: &str) -> Result<String> {
+        let urls = self.line(&["remote", "get-url", "--push", "--all", "--", remote])?;
+        if urls.is_empty() || urls.lines().count() != 1 {
+            return Err("Select a remote with a single push URL.".into());
+        }
+        let mirror = self.run(
+            &[
+                "config",
+                "--type=bool",
+                "--get",
+                &format!("remote.{remote}.mirror"),
+            ],
+            &[0, 1],
+        )?;
+        if mirror.starts_with(b"true") {
+            return Err("Select a remote configured to push individual branches.".into());
+        }
+        Ok(urls)
     }
 
     pub(crate) fn push_preview(
@@ -326,22 +355,7 @@ impl Repository {
         {
             return Err("Enter a valid branch name like feature/review.".into());
         }
-        let urls = self.line(&["remote", "get-url", "--push", "--all", "--", remote])?;
-        if urls.is_empty() || urls.lines().count() != 1 {
-            return Err("Select a remote with a single push URL.".into());
-        }
-        let mirror = self.run(
-            &[
-                "config",
-                "--type=bool",
-                "--get",
-                &format!("remote.{remote}.mirror"),
-            ],
-            &[0, 1],
-        )?;
-        if mirror.starts_with(b"true") {
-            return Err("Select a remote configured to push individual branches.".into());
-        }
+        let urls = self.push_url(remote)?;
         let fetch_url = self.line(&["remote", "get-url", "--", remote])?;
         let specs = self.push_config(&format!("remote.{remote}.fetch"))?;
         let tip = if fetch_url == urls {
@@ -364,7 +378,7 @@ impl Repository {
     }
 }
 
-fn tracking_ref(specs: &[String], destination: &str) -> Option<String> {
+pub(super) fn tracking_ref(specs: &[String], destination: &str) -> Option<String> {
     let matches = |pattern: &str| {
         if let Some((prefix, suffix)) = pattern.split_once('*') {
             destination.strip_prefix(prefix)?.strip_suffix(suffix)

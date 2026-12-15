@@ -170,28 +170,7 @@ impl Review {
                                 .id("sidebar-branch-controls")
                                 .min_h_0()
                                 .overflow_y_scrollbar()
-                                .child(
-                                    div()
-                                        .px_3()
-                                        .py_2()
-                                        .flex()
-                                        .flex_col()
-                                        .gap_2()
-                                        .child(
-                                            div()
-                                                .flex()
-                                                .items_center()
-                                                .gap_1()
-                                                .child(
-                                                    div()
-                                                        .flex_1()
-                                                        .min_w_0()
-                                                        .child(self.branch_button(repo, cx)),
-                                                )
-                                                .child(self.push_button(cx)),
-                                        )
-                                        .child(self.remote_controls(cx)),
-                                ),
+                                .child(self.branch_controls(repo, cx).px_3().py_2()),
                         )
                         .child(
                             div()
