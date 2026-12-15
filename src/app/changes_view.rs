@@ -5,6 +5,7 @@ use gpui_kit::{
     component::{
         ActiveTheme as _, Sizable as _,
         button::{Button, ButtonGroup},
+        scroll::ScrollableElement as _,
         tooltip::Tooltip,
     },
     *,
@@ -158,17 +159,35 @@ impl Review {
                 .bg(theme.sidebar)
                 .child(
                     div()
-                        .px_3()
-                        .py_1p5()
+                        .max_h(relative(0.65))
                         .flex_shrink_0()
                         .flex()
                         .flex_col()
-                        .gap_1()
                         .border_b_1()
                         .border_color(theme.border)
-                        .child(self.branch_button(repo, cx))
                         .child(
                             div()
+                                .id("sidebar-branch-controls")
+                                .min_h_0()
+                                .overflow_y_scrollbar()
+                                .child(
+                                    div()
+                                        .px_3()
+                                        .py_2()
+                                        .flex()
+                                        .flex_col()
+                                        .gap_2()
+                                        .child(self.branch_button(repo, cx))
+                                        .child(self.remote_controls(cx)),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .px_3()
+                                .py_1p5()
+                                .border_t_1()
+                                .border_color(theme.border)
+                                .flex_shrink_0()
                                 .flex()
                                 .items_center()
                                 .justify_between()

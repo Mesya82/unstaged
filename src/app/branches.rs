@@ -88,10 +88,12 @@ impl Review {
             .self_start()
             .min_w_0()
             .max_w_full()
+            .ghost()
+            .icon(gpui_kit::assets::IconName::GitBranch)
             .dropdown_caret(true)
             .accessibility_label(format!("Branches · {label}"))
             .tooltip(format!("Manage branches · {label}"))
-            .child(div().min_w_0().truncate().child(label))
+            .child(div().min_w_0().truncate().font_semibold().child(label))
             .disabled(!self.can_open_folder())
             .on_click(cx.listener(|review, _, window, cx| review.open_branches(window, cx)))
     }

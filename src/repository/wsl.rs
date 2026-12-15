@@ -1,4 +1,5 @@
 use super::console::{GitAction, GitOutcome, STDERR_LIMIT, stderr_excerpt};
+use super::git::FETCH_TIMEOUT;
 use super::{OUTPUT_LIMIT, Repository, Result};
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::process::{Child, ChildStdin, Command, Stdio};
@@ -6,6 +7,7 @@ use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant};
 
 const REPLY_TIMEOUT: Duration = Duration::from_secs(40);
+const FETCH_TRANSPORT_GRACE: Duration = Duration::from_secs(5);
 const BRIDGE_SCRIPT: &str = include_str!("wsl.sh");
 const HELPER_READY: &[u8] = b"unstaged-wsl 1\n";
 const HELPER_FAILURE: i32 = -1;
@@ -20,6 +22,14 @@ enum AttemptEvent<'a> {
     Finish(&'a Result<Reply>),
 }
 
+fn is_git_write(operation: &str) -> bool {
+    matches!(operation, "git_write" | "git_fetch")
+}
+
+fn is_fetch(operation: &str) -> bool {
+    matches!(operation, "git_fetch" | "git_fetch_read")
+}
+
 impl Transport {
     pub fn run_git(
         &self,
@@ -31,14 +41,31 @@ impl Transport {
         action: &GitAction,
     ) -> Result<Vec<u8>> {
         let write = input.is_some();
-        let operation = if write { "git_write" } else { "git" };
+        let fetch = git_args.get(super::git::GIT_OPTIONS.len()) == Some(&"fetch");
+        let operation = match (write, fetch) {
+            (true, true) => "git_fetch",
+            (false, true) => "git_fetch_read",
+            (true, false) => "git_write",
+            _ => "git",
+        };
         let blocks = (limit.div_ceil(1024) + 1).to_string();
-        let arguments: Vec<_> = std::iter::once(blocks.as_str())
-            .chain(input)
+        let fetch_timeout = FETCH_TIMEOUT.as_secs().to_string();
+        let arguments: Vec<_> = fetch
+            .then_some(fetch_timeout.as_str())
+            .into_iter()
+            .chain([blocks.as_str()])
+            .chain(if fetch {
+                Some(input.unwrap_or_default())
+            } else {
+                input
+            })
             .chain(git_args.iter().copied())
             .collect();
+        // A remote can take much longer to reply than a file read on the same worktree.
+        let fetch_transport = fetch.then(Self::default);
+        let transport = fetch_transport.as_ref().unwrap_or(self);
         let mut attempt = None;
-        let mut reply = self.run_recorded(repo, operation, &arguments, |event| match event {
+        let mut reply = transport.run_recorded(repo, operation, &arguments, |event| match event {
             AttemptEvent::Start { retry } => attempt = Some(action.start(repo, git_args, retry)),
             AttemptEvent::Finish(result) => {
                 let attempt = attempt.take().unwrap();
@@ -51,7 +78,7 @@ impl Transport {
                                 "Command output exceeded the preview size limit (exit status {}).",
                                 reply.code
                             ))
-                        } else if !write
+                        } else if (!write || fetch)
                             && reply.code == 124
                             && !accepted_codes.contains(&reply.code)
                         {
@@ -93,7 +120,7 @@ impl Transport {
                 .get(super::git::GIT_OPTIONS.len())
                 .unwrap_or(&"command")
         );
-        if !write && reply.code == 124 && !accepted_codes.contains(&reply.code) {
+        if (!write || fetch) && reply.code == 124 && !accepted_codes.contains(&reply.code) {
             return Err(format!("Timed out while trying to {description}."));
         }
         reply.checked(&description, accepted_codes)
@@ -164,13 +191,13 @@ impl Transport {
             })();
             observe(AttemptEvent::Finish(&result));
             // A lost write reply can mean Git already applied the mutation.
-            if operation != "git_write" && retryable && !retry {
+            if !is_git_write(operation) && !is_fetch(operation) && retryable && !retry {
                 retry = true;
                 observe(AttemptEvent::Start { retry: true });
                 continue;
             }
             let reply = result?;
-            if operation != "git_write" && reply.stdout.len() > OUTPUT_LIMIT {
+            if !is_git_write(operation) && reply.stdout.len() > OUTPUT_LIMIT {
                 return Err("Command output exceeded the preview size limit.".into());
             }
             return Ok(reply);
@@ -364,6 +391,21 @@ impl Connection {
     }
 
     fn request(&mut self, directory: &str, operation: &str, args: &[&str]) -> io::Result<Reply> {
+        self.request_with_fetch_timeout(
+            directory,
+            operation,
+            args,
+            FETCH_TIMEOUT + FETCH_TRANSPORT_GRACE,
+        )
+    }
+
+    fn request_with_fetch_timeout(
+        &mut self,
+        directory: &str,
+        operation: &str,
+        args: &[&str],
+        fetch_wait: Duration,
+    ) -> io::Result<Reply> {
         let mut frame = Vec::new();
         for field in [directory, operation, &args.len().to_string()]
             .into_iter()
@@ -379,24 +421,58 @@ impl Connection {
             frame.push(0);
         }
         let started = Instant::now();
-        let write = operation == "git_write";
+        let write = is_git_write(operation);
+        let mut fetch_deadline = None;
         let mut write_started = false;
         let result = (|| {
             if let Some(startup) = self.startup.take() {
                 receive(&startup, Some(REPLY_TIMEOUT), "The helper did not start.")?;
             }
             write_started = write;
-            self.input.as_mut().unwrap().write_all(&frame)?;
+            if is_fetch(operation) {
+                let send_wait = fetch_wait.min(FETCH_TRANSPORT_GRACE);
+                // If delivery fails at the end of sending, Git could have
+                // received the complete request and started its own deadline.
+                fetch_deadline = Some(Instant::now() + send_wait + fetch_wait);
+                let mut input = self.input.take().unwrap();
+                let (send, sent) = mpsc::sync_channel(1);
+                std::thread::spawn(move || {
+                    let result = input.write_all(&frame).map(|()| input);
+                    let _ = send.send(result);
+                });
+                self.input = Some(receive(
+                    &sent,
+                    Some(send_wait),
+                    "The helper did not accept the Git fetch request.",
+                )?);
+                fetch_deadline = Some(Instant::now() + fetch_wait);
+            } else {
+                self.input.as_mut().unwrap().write_all(&frame)?;
+            }
             receive(
                 &self.replies,
-                (!write).then(|| REPLY_TIMEOUT.saturating_sub(started.elapsed())),
+                fetch_deadline
+                    .map(|deadline| deadline.saturating_duration_since(Instant::now()))
+                    .or_else(|| (!write).then(|| REPLY_TIMEOUT.saturating_sub(started.elapsed()))),
                 "The helper did not return a reply.",
             )
         })();
         if write_started && result.is_err() {
             // Close the request stream and let Git finish before releasing the write lock.
             drop(self.input.take());
-            if let Some(mut child) = self.child.take() {
+            if let Some(deadline) = fetch_deadline {
+                // Allow the Linux watchdog to finish an in-flight fetch after
+                // a lost reply. A stuck launcher cannot keep the lock forever.
+                if let Some(child) = self.child.as_mut() {
+                    while let Ok(None) = child.try_wait() {
+                        let wait = deadline.saturating_duration_since(Instant::now());
+                        if wait.is_zero() {
+                            break;
+                        }
+                        std::thread::sleep(wait.min(Duration::from_millis(25)));
+                    }
+                }
+            } else if let Some(mut child) = self.child.take() {
                 let _ = child.wait();
             }
         }
@@ -660,23 +736,79 @@ mod tests {
 
     #[test]
     fn waits_for_write_completion_after_losing_the_reply() {
+        for operation in ["git_write", "git_fetch"] {
+            let fixture = tempfile::tempdir().unwrap();
+            let marker = fixture.path().join("write-completed");
+            let mut command = Command::new("/bin/bash");
+            command
+                .args([
+                    "-c",
+                    concat!(
+                        "printf 'unstaged-wsl 1\n'; ",
+                        "for field in 1 2 3; do IFS= read -r -d '' value || exit 1; done; ",
+                        "exec 1>&- 2>&-; sleep 0.1; : >\"$1\"",
+                    ),
+                    "helper",
+                ])
+                .arg(&marker);
+            let mut connection = Connection::start(command).unwrap();
+            assert!(connection.request("/repo", operation, &[]).is_err());
+            assert!(marker.is_file());
+        }
+    }
+
+    #[test]
+    fn fetch_deadline_covers_inherited_output_and_keeps_reply_framing() {
         let fixture = tempfile::tempdir().unwrap();
-        let marker = fixture.path().join("write-completed");
+        let root = fixture.path().to_str().unwrap();
         let mut command = Command::new("/bin/bash");
-        command
-            .args([
-                "-c",
-                concat!(
-                    "printf 'unstaged-wsl 1\n'; ",
-                    "for field in 1 2 3; do IFS= read -r -d '' value || exit 1; done; ",
-                    "exec 1>&- 2>&-; sleep 0.1; : >\"$1\"",
-                ),
-                "helper",
-            ])
-            .arg(&marker);
+        command.args(["--noprofile", "--norc", "-c", BRIDGE_SCRIPT]);
         let mut connection = Connection::start(command).unwrap();
-        assert!(connection.request("/repo", "git_write", &[]).is_err());
-        assert!(marker.is_file());
+        let started = Instant::now();
+        let reply = connection
+            .request(
+                root,
+                "git_fetch",
+                &[
+                    "1s",
+                    "2",
+                    "",
+                    "-c",
+                    "alias.hold=!printf 'ref receipt'; printf 'diagnostic\nhttps://user:clipped-secret' >&2; sleep 10 & exit 0",
+                    "hold",
+                ],
+            )
+            .unwrap();
+        assert!(started.elapsed() < Duration::from_secs(5));
+        assert_eq!(reply.code, 124);
+        assert_eq!(reply.stdout, b"ref receipt");
+        assert!(reply.stderr_truncated);
+        let diagnostic = stderr_excerpt(&reply.stderr, reply.stderr_truncated);
+        assert!(diagnostic.contains("diagnostic"));
+        assert!(!diagnostic.contains("clipped-secret"));
+
+        let follow_up = connection
+            .request(root, "git_fetch_read", &["2s", "2", "", "--version"])
+            .unwrap();
+        assert_eq!(follow_up.code, 0);
+        assert!(follow_up.stdout.starts_with(b"git version "));
+    }
+
+    #[test]
+    fn fetch_reply_timeout_bounds_waiting_for_a_stuck_launcher() {
+        let mut command = Command::new("/bin/bash");
+        command.args([
+            "-c",
+            "printf 'unstaged-wsl 1\n'; IFS= read -r -d '' directory; exec sleep 10",
+        ]);
+        let mut connection = Connection::start(command).unwrap();
+        let started = Instant::now();
+        let error = connection
+            .request_with_fetch_timeout("/repo", "git_fetch", &[], Duration::from_millis(250))
+            .err()
+            .unwrap();
+        assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+        assert!(started.elapsed() < Duration::from_secs(3));
     }
 
     #[test]
