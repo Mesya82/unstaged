@@ -39,6 +39,7 @@ pub(crate) struct RemoteStatus {
     pub(crate) remotes: Vec<String>,
     pub(crate) upstream: Option<Upstream>,
     pub(crate) comparison: Option<UpstreamComparison>,
+    pub(crate) push_ahead: Option<usize>,
     pub(crate) pull_blocked: Option<String>,
     pub(crate) dirty: bool,
     pub(crate) head_changed: bool,
@@ -196,7 +197,26 @@ impl Repository {
                 (comparison, reason)
             }
         };
+        let push_ahead = comparison.as_ref().and_then(|counts| {
+            let upstream = upstream.as_ref()?;
+            let remote = upstream.remote.as_deref()?;
+            let index = self
+                .push_remote_index(&counts.branch, &remotes, remote)
+                .ok()?;
+            if remotes.get(index)? != remote || !upstream.source.starts_with(HEADS) {
+                return None;
+            }
+            let specs = self.config_values(&format!("remote.{remote}.fetch")).ok()?;
+            let reference = super::push::tracking_ref(&specs, &upstream.source)?;
+            if upstream.reference.as_ref()? != &reference {
+                return None;
+            }
+            let url = self.push_url(remote).ok()?;
+            (upstream.endpoint == Some(Sha256::digest(url.as_bytes()).into()))
+                .then_some(counts.ahead)
+        });
         Ok(RemoteStatus {
+            push_ahead,
             branch,
             remotes,
             upstream,

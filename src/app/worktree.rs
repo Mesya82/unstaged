@@ -32,6 +32,7 @@ impl Review {
     pub(super) fn can_open_folder(&self) -> bool {
         !self.worktree.is_scanning()
             && !self.commit.is_writing()
+            && !self.push.is_writing()
             && !self.remote_sync.is_running()
             && !self.recent.is_removing()
             && !self.notes.saving()
@@ -88,6 +89,7 @@ impl Review {
         if self.notes.saving()
             || self.worktree.is_scanning()
             || self.commit.is_writing()
+            || self.push.is_writing()
             || self.remote_sync.is_running()
         {
             return;

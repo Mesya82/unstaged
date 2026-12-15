@@ -71,6 +71,7 @@ impl Render for Review {
                         self.worktree.is_scanning()
                             || self.notes.saving()
                             || self.commit.is_writing()
+                            || self.push.is_writing()
                             || self.remote_sync.is_running(),
                     )
                     .on_click(cx.listener(|view, _, _, cx| view.refresh_worktree(cx)))
@@ -129,7 +130,12 @@ impl Render for Review {
                             .then(|| self.review_panel(narrow_review, cx)),
                     ),
             )
-            .child(self.git_console_view(window, cx))
+            .children(
+                self.push
+                    .dialog
+                    .is_none()
+                    .then(|| self.git_console_view(window, cx)),
+            )
     }
 }
 

@@ -295,6 +295,52 @@ fn pull_checks_worktree_after_fetch_and_protects_ignored_files() {
 }
 
 #[test]
+fn push_counter_ignores_tracking_refs_excluded_from_fetch() {
+    let root = tempfile::tempdir().unwrap();
+    let mut fixture = Fixture::new(root.path(), &root.path().join("locks"));
+    git(
+        &fixture.client,
+        &["commit", "--allow-empty", "-m", "Local change"],
+    );
+    fixture.reload();
+    assert_eq!(fixture.repo.remote_status().unwrap().push_ahead, Some(1));
+    git(
+        &fixture.client,
+        &["config", "--add", "remote.origin.fetch", "^refs/heads/main"],
+    );
+    let status = fixture.repo.remote_status().unwrap();
+    assert_eq!(status.comparison.unwrap().ahead, 1);
+    assert_eq!(status.push_ahead, None);
+}
+
+#[test]
+fn push_counter_requires_the_upstream_as_push_destination() {
+    let root = tempfile::tempdir().unwrap();
+    let fixture = Fixture::new(root.path(), &root.path().join("locks"));
+    let client = &fixture.client;
+    let status = || fixture.repo.remote_status().unwrap();
+    assert_eq!(status().push_ahead, Some(0));
+    git(client, &["config", "remote.origin.mirror", "true"]);
+    let mirror = status();
+    assert_eq!(mirror.push_ahead, None);
+    assert_eq!(mirror.comparison.unwrap().behind, 0);
+    git(client, &["config", "--unset", "remote.origin.mirror"]);
+    git(client, &["remote", "add", "fork", "../fork.git"]);
+    git(client, &["config", "remote.pushDefault", "fork"]);
+    assert_eq!(status().push_ahead, None);
+    git(client, &["config", "branch.main.pushRemote", "origin"]);
+    assert_eq!(status().push_ahead, Some(0));
+    git(client, &["config", "remote.origin.pushurl", "../other.git"]);
+    let separate_url = status();
+    assert_eq!(separate_url.push_ahead, None);
+    assert_eq!(separate_url.comparison.unwrap().behind, 0);
+    git(client, &["config", "--unset", "remote.origin.pushurl"]);
+    git(client, &["config", "branch.main.pushRemote", "fork"]);
+    git(client, &["config", "remote.pushDefault", "origin"]);
+    assert_eq!(status().push_ahead, None);
+}
+
+#[test]
 fn fetch_uses_selected_remote_and_refuses_local_branch_mappings() {
     let fixture = tempfile::tempdir().unwrap();
     let root = fixture.path();

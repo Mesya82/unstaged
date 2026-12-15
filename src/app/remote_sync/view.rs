@@ -7,20 +7,18 @@ use gpui_kit::{
         ActiveTheme as _, Icon, Sizable as _,
         button::{Button, ButtonVariants as _},
         select::Select,
-        tooltip::Tooltip,
     },
     prelude::FluentBuilder as _,
     *,
 };
 
-use crate::repository::{RemoteStatus, UpstreamComparison};
+use crate::repository::{Repository, UpstreamComparison};
 
 use super::{Notice, RemotePicker, Review};
 
 impl Review {
-    pub(in crate::app) fn remote_controls(&self, cx: &Context<Self>) -> Div {
+    pub(in crate::app) fn branch_controls(&self, repo: &Repository, cx: &Context<Self>) -> Div {
         let sync = &self.remote_sync;
-        let theme = cx.theme();
         let status = sync.status.as_ref();
         let current = status.filter(|status| !status.head_changed);
         let reading = sync.status_task.is_some() || self.worktree.is_scanning();
@@ -30,27 +28,107 @@ impl Review {
             [remote] => format!("Fetch {remote}"),
             _ => "Fetch…".into(),
         };
+        let counts = current.and_then(|status| status.comparison.as_ref());
+        let push_ahead = current.and_then(|status| status.push_ahead);
         let can_fast_forward = can_preview_pull
-            && current.is_some_and(|status| {
-                status.pull_blocked.is_none()
-                    && status
-                        .comparison
-                        .as_ref()
-                        .is_some_and(|counts| counts.ahead == 0 && counts.behind > 0)
-            });
+            && current.is_some_and(|status| status.pull_blocked.is_none())
+            && counts.is_some_and(|counts| counts.ahead == 0 && counts.behind > 0);
+        let theme = cx.theme();
+        let upstream = current.and_then(|status| status.upstream.as_ref());
+        let details = upstream.map(|upstream| {
+            let label = &upstream.label;
+            match &upstream.remote {
+                Some(_) => sync.last_fetched_at.map_or_else(
+                    || label.clone(),
+                    |at| format!("{label} · {}", fetched_ago(at.elapsed())),
+                ),
+                None if sync.remotes.is_empty() => {
+                    format!("{label} · Local upstream · no Git remotes")
+                }
+                None => format!("{label} · Local upstream"),
+            }
+        });
+        let counted = |button: Button,
+                       action: &str,
+                       count: Option<usize>,
+                       direction: &str,
+                       details: Option<&str>| {
+            let label = match count {
+                Some(n) => format!("{action} · {n} {direction}"),
+                None => action.to_owned(),
+            };
+            let tooltip = match details {
+                Some(details) => format!("{label} · {details}"),
+                None => label.clone(),
+            };
+            button
+                .small()
+                .ghost()
+                .accessibility_label(label)
+                .tooltip(tooltip)
+                .when_some(count, |button, n| {
+                    button.px_1().gap_0p5().child(
+                        div()
+                            .text_xs()
+                            .font_family(theme.mono_font_family.clone())
+                            .child(n.to_string()),
+                    )
+                })
+        };
+        let actions = div()
+            .flex()
+            .flex_shrink_0()
+            .items_center()
+            .gap_0p5()
+            .child(
+                Button::new("fetch-remote")
+                    .ghost()
+                    .small()
+                    .icon(IconName::CloudDownload)
+                    .accessibility_label(fetch_label.clone())
+                    .tooltip(fetch_label)
+                    .disabled(!can_fetch)
+                    .on_click(cx.listener(|view, _, window, cx| {
+                        view.choose_fetch_remote(window, cx);
+                    })),
+            )
+            .child(
+                counted(
+                    Button::new("pull-upstream-preview").icon(IconName::ArrowDownToLine),
+                    "Pull",
+                    counts.map(|c| c.behind),
+                    "behind",
+                    details.as_deref(),
+                )
+                .when(can_fast_forward, |button| button.primary())
+                .disabled(!can_preview_pull || status.is_none())
+                .on_click(cx.listener(|view, _, window, cx| view.open_pull_dialog(window, cx))),
+            )
+            .child(
+                counted(
+                    Button::new("open-push").icon(IconName::ArrowUpFromLine),
+                    "Push",
+                    push_ahead,
+                    "ahead",
+                    details.as_deref().filter(|_| push_ahead.is_some()),
+                )
+                .disabled(!self.can_open_folder())
+                .on_click(cx.listener(|view, _, window, cx| view.open_push(window, cx))),
+            );
         let divergence = current.and_then(|_| sync.divergence());
         let notice = sync
             .notice
             .as_ref()
             .filter(|notice| notice.comparison.is_none() || divergence.is_none());
 
-        let summary = current.and_then(|status| self.upstream_summary(status, cx));
         let fallback = if status.is_some_and(|status| status.head_changed) {
             "Branch changed · Refresh"
         } else if reading {
             "Reading upstream status…"
         } else if sync.status_error.is_some() {
             "Upstream status unavailable"
+        } else if upstream.is_some() {
+            "Counts unavailable"
         } else if status.is_some() && sync.remotes.is_empty() {
             "No Git remotes configured"
         } else if status.is_some_and(|status| status.branch.is_some()) {
@@ -67,59 +145,16 @@ impl Review {
             .text_xs()
             .child(
                 div()
-                    .min_w_0()
                     .flex()
-                    .flex_col()
-                    .overflow_hidden()
-                    .rounded(theme.radius)
-                    .border_1()
-                    .border_color(theme.border)
-                    .bg(theme.background)
-                    .child(summary.unwrap_or_else(|| {
-                        div()
-                            .px_2()
-                            .py_2()
-                            .text_color(theme.muted_foreground)
-                            .child(fallback)
-                    }))
-                    .child(
-                        div()
-                            .flex()
-                            .gap_1()
-                            .p_1()
-                            .border_t_1()
-                            .border_color(theme.border)
-                            .child(
-                                Button::new("fetch-remote")
-                                    .ghost()
-                                    .small()
-                                    .min_w_0()
-                                    .flex_1()
-                                    .icon(IconName::CloudDownload)
-                                    .accessibility_label(fetch_label.clone())
-                                    .tooltip(fetch_label.clone())
-                                    .child(div().min_w_0().truncate().child(fetch_label))
-                                    .disabled(!can_fetch)
-                                    .on_click(cx.listener(|view, _, window, cx| {
-                                        view.choose_fetch_remote(window, cx);
-                                    })),
-                            )
-                            .child(
-                                Button::new("pull-upstream-preview")
-                                    .small()
-                                    .min_w_0()
-                                    .flex_1()
-                                    .outline()
-                                    .when(can_fast_forward, |button| button.primary())
-                                    .icon(IconName::ArrowDownToLine)
-                                    .label("Pull…")
-                                    .disabled(!can_preview_pull || status.is_none())
-                                    .on_click(cx.listener(|view, _, window, cx| {
-                                        view.open_pull_dialog(window, cx)
-                                    })),
-                            ),
-                    ),
+                    .items_center()
+                    .justify_between()
+                    .gap_1()
+                    .child(self.branch_button(repo, cx))
+                    .child(actions),
             )
+            .when(counts.is_none(), |panel| {
+                panel.child(div().text_color(theme.muted_foreground).child(fallback))
+            })
             .children(sync.progress.as_ref().map(|progress| {
                 div()
                     .text_color(theme.muted_foreground)
@@ -141,56 +176,6 @@ impl Review {
                     .cloned()
                     .map(|comparison| self.divergence_notice(comparison, cx)),
             )
-    }
-
-    fn upstream_summary(&self, status: &RemoteStatus, cx: &Context<Self>) -> Option<Div> {
-        let theme = cx.theme();
-        let upstream = status.upstream.as_ref()?;
-        let reference = upstream.label.clone();
-        let source = match &upstream.remote {
-            Some(_) => self.remote_sync.last_fetched_at.map_or_else(
-                || "Last known remote state".into(),
-                |at| fetched_ago(at.elapsed()),
-            ),
-            None if self.remote_sync.remotes.is_empty() => "Local upstream · no Git remotes".into(),
-            None => "Local upstream".into(),
-        };
-        Some(
-            div()
-                .min_w_0()
-                .px_2()
-                .py_2()
-                .flex()
-                .flex_col()
-                .gap_1()
-                .child(
-                    div()
-                        .min_w_0()
-                        .flex()
-                        .items_center()
-                        .gap_2()
-                        .child(
-                            div()
-                                .flex_shrink_0()
-                                .text_color(theme.muted_foreground)
-                                .child("Upstream"),
-                        )
-                        .child(
-                            div()
-                                .id("pull-upstream")
-                                .min_w_0()
-                                .flex_1()
-                                .truncate()
-                                .font_family(theme.mono_font_family.clone())
-                                .child(reference.clone())
-                                .tooltip(move |window, cx| {
-                                    Tooltip::new(reference.clone()).build(window, cx)
-                                }),
-                        ),
-                )
-                .child(comparison_line(status.comparison.as_ref(), cx))
-                .child(div().text_color(theme.muted_foreground).child(source)),
-        )
     }
 
     fn divergence_notice(&self, comparison: UpstreamComparison, cx: &Context<Self>) -> Div {
@@ -537,11 +522,6 @@ fn pull_ref(label: &'static str, reference: &str, icon: IconName, connects: bool
 }
 
 fn pull_comparison(counts: Option<&UpstreamComparison>, remote: bool, cx: &App) -> Div {
-    let label = if remote {
-        "Last known remote state"
-    } else {
-        "Local comparison"
-    };
     div()
         .flex()
         .flex_col()
@@ -555,7 +535,7 @@ fn pull_comparison(counts: Option<&UpstreamComparison>, remote: bool, cx: &App) 
                 .justify_between()
                 .gap_x_3()
                 .gap_y_1()
-                .child(div().font_semibold().child(label))
+                .children((!remote).then(|| div().font_semibold().child("Local comparison")))
                 .child(comparison_line(counts, cx).text_xs()),
         )
         .children(remote.then(|| {

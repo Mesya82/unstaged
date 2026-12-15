@@ -303,7 +303,10 @@ impl Review {
     }
 
     fn commit_write_blocked(&self) -> bool {
-        self.commit_busy() || self.notes.saving() || self.remote_sync.is_running()
+        self.commit_busy()
+            || self.notes.saving()
+            || self.push.is_writing()
+            || self.remote_sync.is_running()
     }
 
     pub(super) fn reload_commit_diff(&mut self, cx: &mut Context<Self>) {

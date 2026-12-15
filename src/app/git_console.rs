@@ -8,6 +8,7 @@ use gpui_kit::{
         input::{TextDecoration, Textarea, TextareaState},
         theme::{ActiveTheme as _, Colorize as _},
     },
+    prelude::FluentBuilder as _,
     *,
 };
 
@@ -25,7 +26,7 @@ struct LogSpan {
 #[derive(Default)]
 pub(super) struct GitConsole {
     pub(super) history: GitHistory,
-    open: bool,
+    pub(super) open: bool,
     show_background: bool,
     reveal: Option<u64>,
     revision: Option<(u64, Hsla, Hsla)>,
@@ -233,7 +234,7 @@ fn remap_selection(
 }
 
 impl Review {
-    fn set_git_console_open(&mut self, open: bool, cx: &mut Context<Self>) {
+    pub(super) fn set_git_console_open(&mut self, open: bool, cx: &mut Context<Self>) {
         if self.git_console.open != open {
             self.git_console.open = open;
             self.git_console.poll = None;
@@ -276,40 +277,62 @@ impl Review {
         self.set_git_console_open(true, cx);
     }
 
-    pub(super) fn git_console_view(
+    pub(super) fn git_console_view(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Div {
+        self.git_console_panel(window, cx, Some(px(230.)))
+    }
+
+    pub(super) fn git_console_panel(
         &mut self,
         window: &mut Window,
         cx: &mut Context<Self>,
-    ) -> impl IntoElement {
+        max_height: Option<Pixels>,
+    ) -> Div {
         let open = self.git_console.open;
+        let fills_pane = max_height.is_none();
         let toolbar = div()
             .flex()
             .flex_wrap()
+            .flex_shrink_0()
             .items_center()
             .gap_1()
             .px_2()
             .py_1()
+            .children(
+                fills_pane.then(|| div().px_1().text_xs().font_semibold().child("Git Console")),
+            )
             .child(
                 Button::new("toggle-git-console")
                     .ghost()
                     .small()
-                    .icon(if open {
+                    .icon(if fills_pane {
+                        IconName::ArrowLeft
+                    } else if open {
                         IconName::ChevronDown
                     } else {
                         IconName::ChevronUp
                     })
-                    .label("Git Console")
-                    .font_semibold()
-                    .toggled(open)
+                    .label(if fills_pane {
+                        "Back to diff"
+                    } else {
+                        "Git Console"
+                    })
+                    .when(!fills_pane, |button| button.font_semibold())
+                    .toggled(open && !fills_pane)
                     .on_click(
                         cx.listener(move |view, _, _, cx| view.set_git_console_open(!open, cx)),
                     ),
             );
         let theme = cx.theme();
         let panel = div()
-            .flex_shrink_0()
-            .border_t_1()
-            .border_color(theme.border);
+            .when(fills_pane, |panel| {
+                panel.size_full().min_h_0().flex().flex_col()
+            })
+            .when(!fills_pane, |panel| {
+                panel
+                    .flex_shrink_0()
+                    .border_t_1()
+                    .border_color(theme.border)
+            });
         if !open {
             return panel.child(toolbar);
         }
@@ -317,7 +340,7 @@ impl Review {
         let input = self.git_console.update_log(window, cx);
         let copy = input.clone();
         let show_background = self.git_console.show_background;
-        let log_height = px(230.).min(window.viewport_size().height * 0.38);
+        let log_height = max_height.map(|height| height.min(window.viewport_size().height * 0.38));
         let theme = cx.theme();
         let toolbar = toolbar
             .child(div().flex_1())
@@ -368,6 +391,7 @@ impl Review {
             );
         panel.child(toolbar).child(
             div()
+                .when(fills_pane, |log| log.flex_1().min_h_0().min_w_0())
                 .border_t_1()
                 .border_color(theme.border)
                 .bg(theme.sidebar)
@@ -379,7 +403,8 @@ impl Review {
                         .accessibility_id("git-console-log")
                         .aria_label("Git Console output")
                         .w_full()
-                        .h(log_height)
+                        .when_some(log_height, |log, height| log.h(height))
+                        .when(fills_pane, |log| log.h_full())
                         .font_family(theme.mono_font_family.clone())
                         .text_size(px(13.))
                         .line_height(px(LOG_LINE_HEIGHT)),

@@ -120,6 +120,9 @@ impl Repository {
             .env_remove("GIT_WORK_TREE")
             .env_remove("GIT_COMMON_DIR")
             .env_remove("GIT_INDEX_FILE");
+        if input.is_none() && !fetch {
+            command.env("GIT_ALLOW_PROTOCOL", "");
+        }
         if input.is_some_and(|input| !input.is_empty()) {
             command.stdin(Stdio::piped());
         }

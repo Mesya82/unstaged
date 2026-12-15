@@ -6,6 +6,7 @@ mod diff;
 mod git_console;
 mod language_settings;
 mod navigation;
+mod push;
 mod recent_folders;
 mod remote_sync;
 mod view;
@@ -26,6 +27,7 @@ use self::{
     git_console::GitConsole,
     language_settings::LanguageSettings,
     navigation::Navigation,
+    push::PushView,
     recent_folders::RecentFolders,
     remote_sync::RemoteSync,
     worktree::{Worktree, WorktreeScan},
@@ -38,6 +40,7 @@ assets::icon_assets!(
     [
         AppWindow,
         ArrowDownToLine,
+        ArrowUpFromLine,
         CircleDot,
         CloudDownload,
         GitBranch
@@ -73,6 +76,7 @@ struct Review {
     git_console: GitConsole,
     branches: BranchPicker,
     commit: CommitView,
+    push: PushView,
     remote_sync: RemoteSync,
 }
 
