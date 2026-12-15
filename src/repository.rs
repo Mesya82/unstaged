@@ -10,6 +10,7 @@ mod console;
 mod git;
 mod host;
 mod push;
+mod remotes;
 mod source;
 mod wsl;
 
@@ -56,6 +57,10 @@ pub(crate) use branches::{BranchCatalog, BranchHead, BranchOperation, LocalBranc
 pub(crate) use commit::{CommitIndex, IndexEdit, IndexSide};
 pub(crate) use console::{GitAction, GitHistory};
 pub(crate) use push::{OutgoingCommit, PushChanges, PushPreview};
+pub(crate) use remotes::{
+    CommitSide, FetchObservation, PullOutcome, PullStage, REMOTE_COMMIT_PAGE_SIZE, RemoteCommit,
+    RemoteStatus, UpstreamComparison,
+};
 pub use source::FileRevision;
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]

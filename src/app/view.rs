@@ -31,6 +31,7 @@ impl Render for Review {
         let theme = cx.theme();
         let window_width = window.viewport_size().width;
         let compact_header = window_width < px(760.);
+        let icon_header = window_width < px(620.);
         let narrow_review = window_width < px(1000.);
         let compact_toolbar =
             narrow_review || (self.show_review_panel() && window_width < px(1240.));
@@ -44,7 +45,10 @@ impl Render for Review {
             .when(compact_header, |header| header.gap_2().px_2())
             .border_b_1()
             .border_color(theme.border)
-            .child(div().font_semibold().child("Unstaged"))
+            .children(
+                (!icon_header || self.worktree.repo.is_none())
+                    .then(|| div().font_semibold().child("Unstaged")),
+            )
             .children(self.worktree.repo.is_some().then(|| {
                 self.open_folder_button(cx)
                     .when(compact_header, |button| button.small())
@@ -52,16 +56,23 @@ impl Render for Review {
             .children(self.worktree.repo.is_some().then(|| {
                 Button::new("refresh-changes")
                     .when(compact_header, |button| button.small())
-                    .label(if self.worktree.stale {
+                    .label(if self.worktree.stale && !icon_header {
                         "Changes available · Refresh"
                     } else {
                         "Refresh"
+                    })
+                    .when(self.worktree.stale && icon_header, |button| {
+                        button
+                            .icon(gpui_kit::assets::IconName::CircleDot)
+                            .tooltip("Changes available · Refresh")
+                            .accessibility_label("Changes available · Refresh")
                     })
                     .disabled(
                         self.worktree.is_scanning()
                             || self.notes.saving()
                             || self.commit.is_writing()
-                            || self.push.is_writing(),
+                            || self.push.is_writing()
+                            || self.remote_sync.is_running(),
                     )
                     .on_click(cx.listener(|view, _, _, cx| view.refresh_worktree(cx)))
             }))
@@ -81,7 +92,13 @@ impl Render for Review {
                 Button::new("new-window")
                     .when(compact_header, |button| button.small())
                     .ghost()
-                    .label("New window")
+                    .when(!icon_header, |button| button.label("New window"))
+                    .when(icon_header, |button| {
+                        button
+                            .icon(gpui_kit::assets::IconName::AppWindow)
+                            .tooltip("New window")
+                            .accessibility_label("New window")
+                    })
                     .on_click(cx.listener(|view, _, _, cx| view.open_new_window(cx))),
             )
             .child(

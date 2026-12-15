@@ -16,9 +16,44 @@ source_path() {
 }
 
 bounded_output() {
-    head -c "$1"
+    # Flush short reads before a writer closes the pipe.
+    dd bs=4096 count="$1" iflag=count_bytes status=none
     cat >/dev/null
 }
+
+bounded_git() {
+    local blocks=$1 input=$2
+    shift 2
+    {
+        printf '%s' "$input" | git "$@" 2>&3 | bounded_output "$((blocks * 1024))"
+        exit "${PIPESTATUS[1]}"
+    } 3>&1 1>&4 | bounded_output 4097 >&2
+    return "${PIPESTATUS[0]}"
+}
+
+run_fetch() {
+    local status_file=$temp/fetch-status result
+    rm -f -- "$status_file" || return 1
+    # Time the entire pipeline. Git can exit while a helper still owns an output pipe.
+    # Timeout must terminate the capture processes even if a writer escaped its group.
+    {
+        timeout --signal=KILL "$1" /bin/bash --noprofile --norc -c '
+            status_file=$1
+            shift
+            bounded_git "$@" 4>&1
+            printf "%s\n" "$?" >"$status_file"
+        ' capture "$status_file" "${@:2}" </dev/null 2>&5
+    } 5>&2 2>/dev/null
+    result=$?
+    if ((result == 137)); then
+        fetch_timed_out=1
+        return 124
+    fi
+    if ((result != 0)); then return "$result"; fi
+    IFS= read -r result <"$status_file" || return 1
+    return "$result"
+}
+export -f bounded_output bounded_git
 
 run_request() {
     if ! cd -P -- "$directory"; then
@@ -26,23 +61,25 @@ run_request() {
         return 1
     fi
     case "$operation" in
-        git|git_write)
+        git|git_write|git_fetch|git_fetch_read)
             if ! type -P git >/dev/null; then
                 printf 'Git is unavailable on the worktree host. Install Git or add it to PATH.\n' >&2
                 helper_failed=1
                 return 1
             fi
-            if [[ "$operation" == git_write ]]; then
-                # Bound command output without limiting files Git writes into the worktree.
-                {
-                    printf '%s' "${arguments[1]}" | git "${arguments[@]:2}" 2>&3 |
-                        bounded_output "$((arguments[0] * 1024))"
-                    exit "${PIPESTATUS[1]}"
-                } 3>&1 1>&4 | bounded_output 4097 >&2
-                return "${PIPESTATUS[0]}"
-            fi
-            # Limit temporary files even if Git or a filter generates unexpectedly large output.
-            (set +o posix; ulimit -f "${arguments[0]}" && GIT_ALLOW_PROTOCOL= timeout --kill-after=1s 30s git "${arguments[@]:1}" </dev/null)
+            case "$operation" in
+                git_write)
+                    # Bound command output without limiting files Git writes into the worktree.
+                    bounded_git "${arguments[@]}"
+                    ;;
+                git_fetch|git_fetch_read)
+                    run_fetch "${arguments[@]}"
+                    ;;
+                git)
+                    # Limit temporary files even if Git or a filter generates unexpectedly large output.
+                    (set +o posix; ulimit -f "${arguments[0]}" && GIT_ALLOW_PROTOCOL= timeout --kill-after=1s 30s git "${arguments[@]:1}" </dev/null)
+                    ;;
+            esac
             ;;
         untracked_source)
             if [[ -L "${arguments[0]}" ]]; then
@@ -67,6 +104,12 @@ run_request() {
             source_path "${arguments[0]}" || return $?
             stat -c '%d:%i:%f:%s:%y:%z' -- "$file"
             ;;
+        git_state)
+            for state in "${arguments[@]:1}"; do
+                [[ -e "${arguments[0]}/$state" ]] && return 0
+            done
+            return 44
+            ;;
         *) return 64 ;;
     esac
 }
@@ -82,6 +125,7 @@ while IFS= read -r -d '' directory; do
         arguments+=("$argument")
     done
     helper_failed=0
+    fetch_timed_out=0
     run_request >"$temp/out" 2>"$temp/err" 4>&1
     code=$?
     # Keep helper failures distinct from every possible Git exit code.
@@ -89,7 +133,7 @@ while IFS= read -r -d '' directory; do
     sizes=$(stat -c '%s' -- "$temp/out" "$temp/err") || exit 1
     out_size=${sizes%%$'\n'*}
     err_size=${sizes##*$'\n'}
-    err_truncated=0
+    err_truncated=$fetch_timed_out
     if ((err_size > 4096)); then
         err_size=4096
         err_truncated=1

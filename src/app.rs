@@ -8,10 +8,11 @@ mod language_settings;
 mod navigation;
 mod push;
 mod recent_folders;
+mod remote_sync;
 mod view;
 mod worktree;
 
-use std::{path::PathBuf, process::Command, sync::mpsc};
+use std::{borrow::Cow, path::PathBuf, process::Command, sync::mpsc};
 
 use gpui_kit::*;
 
@@ -28,10 +29,39 @@ use self::{
     navigation::Navigation,
     push::PushView,
     recent_folders::RecentFolders,
+    remote_sync::RemoteSync,
     worktree::{Worktree, WorktreeScan},
 };
 
 const APP_TITLE: &str = "Unstaged";
+
+assets::icon_assets!(
+    ReviewIcons,
+    [
+        AppWindow,
+        ArrowDownToLine,
+        CircleDot,
+        CloudDownload,
+        GitBranch
+    ]
+);
+
+struct AppAssets;
+
+impl AssetSource for AppAssets {
+    fn load(&self, path: &str) -> Result<Option<Cow<'static, [u8]>>> {
+        match ReviewIcons.load(path)? {
+            Some(icon) => Ok(Some(icon)),
+            None => assets::Assets.load(path),
+        }
+    }
+
+    fn list(&self, path: &str) -> Result<Vec<SharedString>> {
+        let mut entries = assets::Assets.list(path)?;
+        entries.extend(ReviewIcons.list(path)?);
+        Ok(entries)
+    }
+}
 
 #[derive(Default)]
 struct Review {
@@ -46,6 +76,7 @@ struct Review {
     branches: BranchPicker,
     commit: CommitView,
     push: PushView,
+    remote_sync: RemoteSync,
 }
 
 impl Review {
@@ -105,7 +136,7 @@ pub(crate) fn run(path: Option<PathBuf>) {
         });
         (receiver, action)
     });
-    application().with_assets(assets::Assets).run(move |cx| {
+    application().with_assets(AppAssets).run(move |cx| {
         init(cx);
         open_review_window(history, startup, cx).detach_and_log_err(cx);
     });
@@ -159,9 +190,9 @@ fn open_review_window(
 
 #[cfg(all(test, target_os = "linux"))]
 mod tests {
-    use super::open_review_window;
+    use super::{AppAssets, open_review_window};
     use crate::repository::{GitHistory, Repository};
-    use gpui_kit::{AsyncApp, assets, init, platform};
+    use gpui_kit::{AsyncApp, init, platform};
     use std::process::Command;
 
     #[test]
@@ -180,34 +211,32 @@ mod tests {
         std::fs::create_dir(&subfolder).unwrap();
         let (repo, _) = Repository::open(subfolder, None).unwrap();
 
-        platform::headless()
-            .with_assets(assets::Assets)
-            .run(move |cx| {
-                init(cx);
-                let opened = open_review_window(GitHistory::default(), None, cx);
-                cx.spawn(async move |cx| {
-                    let (window, review) = opened.await.unwrap();
-                    let title = |cx: &mut AsyncApp| {
-                        window
-                            .update(cx, |_, window, _| window.window_title())
-                            .unwrap()
-                    };
-                    assert_eq!(title(cx), "Unstaged");
+        platform::headless().with_assets(AppAssets).run(move |cx| {
+            init(cx);
+            let opened = open_review_window(GitHistory::default(), None, cx);
+            cx.spawn(async move |cx| {
+                let (window, review) = opened.await.unwrap();
+                let title = |cx: &mut AsyncApp| {
+                    window
+                        .update(cx, |_, window, _| window.window_title())
+                        .unwrap()
+                };
+                assert_eq!(title(cx), "Unstaged");
 
-                    review.update(cx, |view, cx| {
-                        view.worktree.repo = Some(repo);
-                        cx.notify();
-                    });
-                    assert_eq!(title(cx), "Démo repo - Unstaged");
+                review.update(cx, |view, cx| {
+                    view.worktree.repo = Some(repo);
+                    cx.notify();
+                });
+                assert_eq!(title(cx), "Démo repo - Unstaged");
 
-                    review.update(cx, |view, cx| {
-                        view.worktree.repo = None;
-                        cx.notify();
-                    });
-                    assert_eq!(title(cx), "Unstaged");
-                    cx.update(|cx| cx.quit());
-                })
-                .detach();
-            });
+                review.update(cx, |view, cx| {
+                    view.worktree.repo = None;
+                    cx.notify();
+                });
+                assert_eq!(title(cx), "Unstaged");
+                cx.update(|cx| cx.quit());
+            })
+            .detach();
+        });
     }
 }

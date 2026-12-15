@@ -188,7 +188,7 @@ impl Review {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.commit_busy() || self.notes.saving() {
+        if self.commit_write_blocked() {
             return;
         }
         let Some(index) = &self.commit.index else {
@@ -302,6 +302,13 @@ impl Review {
         self.worktree.is_scanning() || self.commit.scan.is_some() || self.commit.is_writing()
     }
 
+    fn commit_write_blocked(&self) -> bool {
+        self.commit_busy()
+            || self.notes.saving()
+            || self.push.is_writing()
+            || self.remote_sync.is_running()
+    }
+
     pub(super) fn reload_commit_diff(&mut self, cx: &mut Context<Self>) {
         if self.commit.reviewing || self.commit_busy() {
             return;
@@ -373,7 +380,7 @@ impl Review {
     }
 
     fn edit_commit_index(&mut self, edit: IndexEdit, window: &mut Window, cx: &mut Context<Self>) {
-        if self.commit_busy() || self.notes.saving() {
+        if self.commit_write_blocked() {
             return;
         }
         let (Some(index), Some(repo)) = (self.commit.index.clone(), self.worktree.repo.clone())
@@ -511,7 +518,7 @@ impl Review {
                 } else {
                     "Commit"
                 })
-                .disabled(busy || conflicts || staged == 0 || !has_message || self.notes.saving())
+                .disabled(self.commit_write_blocked() || conflicts || staged == 0 || !has_message)
                 .on_click(cx.listener(move |view, _, window, cx| {
                     let message = input.read(cx).text().to_string();
                     if !message.trim().is_empty() {
@@ -724,8 +731,7 @@ impl Review {
                         .small()
                         .label(bulk_action)
                         .disabled(
-                            self.commit_busy()
-                                || self.notes.saving()
+                            self.commit_write_blocked()
                                 || !changes
                                     .iter()
                                     .any(|change| change.kind != ChangeKind::Conflicted),
@@ -944,9 +950,7 @@ impl Review {
                             format!("{action} {}", change.path)
                         })
                         .disabled(
-                            self.commit_busy()
-                                || self.notes.saving()
-                                || change.kind == ChangeKind::Conflicted,
+                            self.commit_write_blocked() || change.kind == ChangeKind::Conflicted,
                         )
                         .on_click(cx.listener(move |view, _, window, cx| {
                             view.edit_staging_rows(side, Some(index), window, cx)

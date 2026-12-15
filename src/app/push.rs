@@ -371,7 +371,7 @@ impl Review {
             return;
         };
         let upstream = self.push.set_upstream;
-        if self.push.is_writing() || self.push.success || !preview.can_push(upstream) {
+        if !self.can_open_folder() || self.push.success || !preview.can_push(upstream) {
             return;
         }
         self.push.error = None;

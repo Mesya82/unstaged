@@ -42,6 +42,10 @@ impl BranchHead {
     pub(crate) fn is_unborn(&self) -> bool {
         self.oid == "(initial)"
     }
+
+    pub(super) fn matches(&self, branch: Option<&str>, tip: Option<&str>) -> bool {
+        self.name.as_deref() == branch && tip.unwrap_or("(initial)") == self.oid
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
