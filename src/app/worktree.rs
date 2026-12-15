@@ -32,6 +32,7 @@ impl Review {
     pub(super) fn can_open_folder(&self) -> bool {
         !self.worktree.is_scanning()
             && !self.commit.is_writing()
+            && !self.remote_sync.is_running()
             && !self.recent.is_removing()
             && !self.notes.saving()
     }
@@ -72,6 +73,8 @@ impl Review {
         }
         self.revoke_navigation();
         self.commit = Default::default();
+        self.dismiss_remote_dialogs(cx);
+        self.remote_sync = Default::default();
         self.worktree.repo = None;
         self.diff.current = None;
         self.worktree.changes = Arc::default();
@@ -82,15 +85,30 @@ impl Review {
     }
 
     pub(super) fn refresh_worktree(&mut self, cx: &mut Context<Self>) {
-        if self.notes.saving() || self.worktree.is_scanning() || self.commit.is_writing() {
+        if self.notes.saving()
+            || self.worktree.is_scanning()
+            || self.commit.is_writing()
+            || self.remote_sync.is_running()
+        {
             return;
         }
+        let action = self.git_console.history.action("Refresh", false);
+        self.remote_sync.clear_result();
+        self.rescan_worktree(action, cx);
+    }
+
+    pub(super) fn rescan_after_pull(&mut self, action: GitAction, cx: &mut Context<Self>) {
+        self.worktree.stale = true;
+        self.worktree.branch_progress = Some("Refreshing after Pull…");
+        self.rescan_worktree(action, cx);
+    }
+
+    fn rescan_worktree(&mut self, action: GitAction, cx: &mut Context<Self>) {
         let Some(repo) = self.worktree.repo.clone() else {
             return;
         };
         let previous_path = self.displayed_path();
         self.prepare_scan();
-        let action = self.git_console.history.action("Refresh", false);
         let repo = repo.with_git_action(action.clone());
         self.load_worktree(move || repo.refresh(), action, previous_path, false, cx);
     }
@@ -105,6 +123,7 @@ impl Review {
             return;
         };
         let previous_path = self.displayed_path();
+        self.remote_sync.clear_result();
         self.prepare_scan();
         self.worktree.branch_progress = Some(operation.progress());
         let action = self.git_console.history.action(operation.label(), false);
@@ -135,6 +154,7 @@ impl Review {
 
     fn prepare_scan(&mut self) {
         self.branches = Default::default();
+        self.remote_sync.cancel_status_read();
         self.commit.cancel_reads();
         self.diff.cancel_file_load();
         self.worktree.message = None;
@@ -204,6 +224,7 @@ impl Review {
                             view.commit.reviewing = false;
                         }
                         view.reload_notes(cx);
+                        view.reload_remote_status(cx);
                     }
                     Err(error) => {
                         if branch_write {
