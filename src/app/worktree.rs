@@ -55,6 +55,7 @@ impl Review {
             }
             Ok(Err(error)) => {
                 let _ = view.update(cx, |view, cx| {
+                    view.close_history();
                     view.show_error(format!("Could not open the folder picker. {error}"));
                     cx.notify();
                 });
@@ -69,7 +70,11 @@ impl Review {
         scan: impl FnOnce(GitAction) -> WorktreeScan + Send + 'static,
         cx: &mut Context<Self>,
     ) {
-        if !self.can_open_folder() || !self.reset_notes(cx) {
+        if !self.can_open_folder() {
+            return;
+        }
+        if !self.reset_notes(cx) {
+            self.close_history();
             return;
         }
         self.revoke_navigation();
@@ -155,6 +160,7 @@ impl Review {
     }
 
     fn prepare_scan(&mut self) {
+        self.close_history();
         self.branches = Default::default();
         self.remote_sync.cancel_status_read();
         self.commit.cancel_reads();

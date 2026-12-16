@@ -8,6 +8,7 @@ mod branches;
 mod commit;
 mod console;
 mod git;
+mod history;
 mod host;
 mod push;
 mod remotes;
@@ -56,7 +57,9 @@ impl Change {
 pub(crate) use branches::{BranchCatalog, BranchHead, BranchOperation, LocalBranch};
 pub(crate) use commit::{CommitIndex, IndexEdit, IndexSide};
 pub(crate) use console::{GitAction, GitHistory};
-pub(crate) use push::{OutgoingCommit, PushChanges, PushPreview};
+pub(crate) use git::CommitChanges;
+pub(crate) use history::{HISTORY_PAGE_SIZE, HistoryCommit};
+pub(crate) use push::{OutgoingCommit, PushPreview};
 pub(crate) use remotes::{
     CommitSide, FetchObservation, PullOutcome, PullStage, REMOTE_COMMIT_PAGE_SIZE, RemoteCommit,
     RemoteStatus, UpstreamComparison,

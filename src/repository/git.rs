@@ -1,5 +1,5 @@
 use super::console::{GitAttempt, GitOutcome, STDERR_LIMIT, stderr_excerpt};
-use super::{Change, ChangeKind, LineCounts, OUTPUT_LIMIT, Repository, Result};
+use super::{Change, ChangeKind, LineCounts, OUTPUT_LIMIT, Repository, Result, SOURCE_LIMIT};
 use std::collections::{HashMap, HashSet};
 use std::io::{self, Read as _, Seek as _, Write as _};
 #[cfg(unix)]
@@ -13,6 +13,7 @@ pub(super) const FETCH_TIMEOUT: Duration = Duration::from_secs(120);
 const FETCH_POLL_INTERVAL: Duration = Duration::from_millis(10);
 
 pub(super) const DIFF_OPTIONS: &[&str] = &["--no-ext-diff", "--no-textconv", "--no-color"];
+const COMMIT_DIFF_OPTIONS: &[&str] = &["--ignore-submodules=none", "--submodule=short"];
 pub(super) const GIT_OPTIONS: &[&str] = &[
     "--no-optional-locks",
     "--no-pager",
@@ -25,6 +26,17 @@ pub(super) const GIT_OPTIONS: &[&str] = &[
     "core.bigFileThreshold=2m",
 ];
 
+#[derive(Default)]
+pub(crate) struct CommitChanges {
+    from: String,
+    to: String,
+    pub(crate) files: Vec<Change>,
+    pub(crate) unavailable: Vec<String>,
+    pub(crate) exact_moves: HashMap<String, String>,
+    pub(crate) file_modes: HashMap<String, String>,
+    pub(crate) stats_failure: Option<u64>,
+}
+
 impl Repository {
     pub fn baseline(&self) -> &str {
         &self.base
@@ -34,20 +46,84 @@ impl Repository {
         self.patch_between(change, &[&self.base])
     }
 
+    pub(super) fn commit_changes(&self, from: Option<&str>, to: &str) -> Result<CommitChanges> {
+        let from = match from {
+            Some(from) => from.to_owned(),
+            None => self.diff_base("(initial)")?,
+        };
+        let list = |options: &[&str]| {
+            let mut args = vec!["diff", "--raw", "-z"];
+            args.extend_from_slice(DIFF_OPTIONS);
+            args.extend_from_slice(COMMIT_DIFF_OPTIONS);
+            args.extend_from_slice(options);
+            args.extend_from_slice(&[&from, to, "--"]);
+            self.run(&args, &[0])
+        };
+        let mut stats_failure = None;
+        let output = list(&["--no-abbrev", "--numstat", "-M"]).or_else(|_| {
+            // Partial clones can enumerate tree entries without reading missing blobs.
+            stats_failure = self
+                .git_action
+                .as_ref()
+                .and_then(|action| action.failure_id());
+            list(&["--no-renames"])
+        })?;
+        let mut comparison = CommitChanges {
+            from,
+            to: to.into(),
+            stats_failure,
+            ..Default::default()
+        };
+        comparison.files = parse_changes(&output, &[], &[], Some(&mut comparison))?;
+        Ok(comparison)
+    }
+
+    pub(crate) fn comparison_patch(
+        &self,
+        changes: &CommitChanges,
+        file: &Change,
+    ) -> Result<String> {
+        let (from, to) = (changes.from.as_str(), changes.to.as_str());
+        let mut args = COMMIT_DIFF_OPTIONS.to_vec();
+        args.extend_from_slice(&["--src-prefix=a/", "--dst-prefix=b/"]);
+        let (old, new);
+        if let ChangeKind::Moved { from: source } = &file.kind {
+            // Path-limited rename detection can pair a different source with the destination.
+            old = format!("{from}:{source}");
+            new = format!("{to}:{}", file.path);
+            args.extend_from_slice(&[&old, &new, "--"]);
+        } else {
+            // A literal pathspec also matches descendants after a file/directory swap.
+            args.push("--no-renames");
+            match file.kind {
+                ChangeKind::Added => args.push("--diff-filter=A"),
+                ChangeKind::Removed => args.push("--diff-filter=D"),
+                _ => {}
+            }
+            args.extend_from_slice(&[from, to, "--", &file.path]);
+        }
+        let patch = self.read_patch(&args, &[0])?;
+        check_comparison_size(&patch)?;
+        Ok(patch)
+    }
+
     pub(super) fn patch_between(&self, change: &Change, comparison: &[&str]) -> Result<String> {
+        if change.untracked {
+            return self.read_patch(&["--no-index", "--", "/dev/null", &change.path], &[0, 1]);
+        }
+        let mut args = comparison.to_vec();
+        args.extend_from_slice(&["--", change.baseline_path()]);
+        if change.baseline_path() != change.path {
+            args.push(&change.path);
+        }
+        self.read_patch(&args, &[0])
+    }
+
+    fn read_patch(&self, comparison: &[&str], accepted: &[i32]) -> Result<String> {
         let mut args = vec!["diff", "--patch", "--unified=50000", "-M"];
         args.extend_from_slice(DIFF_OPTIONS);
-        let output = if change.untracked {
-            args.extend_from_slice(&["--no-index", "--", "/dev/null", &change.path]);
-            self.run(&args, &[0, 1])?
-        } else {
-            args.extend_from_slice(comparison);
-            args.extend_from_slice(&["--", change.baseline_path()]);
-            if change.baseline_path() != change.path {
-                args.push(&change.path);
-            }
-            self.run(&args, &[0])?
-        };
+        args.extend_from_slice(comparison);
+        let output = self.run(&args, accepted)?;
         String::from_utf8(output).map_err(|_| "This diff is unavailable as UTF-8 text.".into())
     }
 
@@ -61,6 +137,29 @@ impl Repository {
             line
         };
         Ok(line.into())
+    }
+
+    pub(super) fn commit_at(&self, reference: &str) -> Result<Option<String>> {
+        self.revision_at(&format!("{reference}^{{commit}}"))
+    }
+
+    pub(super) fn revision_at(&self, revision: &str) -> Result<Option<String>> {
+        let bytes = self.run(
+            &[
+                "rev-parse",
+                "--verify",
+                "--quiet",
+                "--end-of-options",
+                revision,
+            ],
+            &[0, 1],
+        )?;
+        let oid = std::str::from_utf8(git_line(&bytes))
+            .map_err(|_| "Git returned an invalid commit ID.")?;
+        if !oid.is_empty() && !valid_oid(oid) {
+            return Err("Git returned an invalid commit ID.".into());
+        }
+        Ok((!oid.is_empty()).then(|| oid.to_owned()))
     }
 
     pub(super) fn run(&self, args: &[&str], accepted_codes: &[i32]) -> Result<Vec<u8>> {
@@ -136,6 +235,52 @@ impl Repository {
             fetch,
         )
     }
+}
+
+// Git's unified context option does not limit the number of changed lines.
+pub(super) fn check_comparison_size(patch: &str) -> Result<()> {
+    let mut in_hunk = false;
+    let mut sides = [(0usize, 0usize); 2];
+    let mut patch = patch.split_inclusive('\n').peekable();
+    while let Some(line) = patch.next() {
+        if line.starts_with("@@ ") {
+            in_hunk = true;
+        } else if line.starts_with("diff --git ") {
+            in_hunk = false;
+        } else if in_hunk {
+            let affected = match line.as_bytes()[0] {
+                b'-' => &mut sides[..1],
+                b'+' => &mut sides[1..],
+                // diff.suppressBlankEmpty omits the space on blank context lines.
+                b' ' | b'\n' => &mut sides[..],
+                _ => continue,
+            };
+            // Git adds a synthetic LF before the missing-newline marker.
+            let synthetic = patch.peek().is_some_and(|next| next.starts_with("\\ "));
+            let content = line.len() - usize::from(line != "\n") - usize::from(synthetic);
+            for (lines, bytes) in affected {
+                *lines += 1;
+                *bytes += content;
+                if *lines > 50_000 || *bytes > SOURCE_LIMIT {
+                    return Err(
+                        "This diff exceeds the limit of 50,000 lines or 2 MiB per side.".into(),
+                    );
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+pub(super) fn valid_oid(id: &str) -> bool {
+    matches!(id.len(), 40 | 64) && id.bytes().all(|byte| byte.is_ascii_hexdigit())
+}
+
+pub(super) fn git_line(bytes: &[u8]) -> &[u8] {
+    bytes
+        .strip_suffix(b"\r\n")
+        .or_else(|| bytes.strip_suffix(b"\n"))
+        .unwrap_or(bytes)
 }
 
 fn capture(
@@ -627,29 +772,93 @@ pub(super) fn changes(
     untracked: &[&str],
     conflicts: &[&str],
 ) -> Result<Vec<Change>> {
-    let tracked = std::str::from_utf8(tracked).map_err(|_| "Git returned a non-UTF-8 path.")?;
-    let mut rows = tracked.split_terminator('\0').peekable();
+    parse_changes(tracked, untracked, conflicts, None)
+}
+
+fn comparison_mode(before: &str, after: &str) -> Option<String> {
+    let mode = if after == "000000" { before } else { after };
+    if before != after && before != "000000" && after != "000000" {
+        let label = |value| match value {
+            "120000" => "Symlink (120000)",
+            "160000" => "Submodule (160000)",
+            _ => value,
+        };
+        return Some(format!("Mode {} → {}", label(before), label(after)));
+    }
+    match mode {
+        "120000" => Some("Symlink · 120000".into()),
+        "160000" => Some("Submodule · 160000".into()),
+        "100755" => Some("Executable · 100755".into()),
+        _ => None,
+    }
+}
+
+fn parse_changes(
+    tracked: &[u8],
+    untracked: &[&str],
+    conflicts: &[&str],
+    mut comparison: Option<&mut CommitChanges>,
+) -> Result<Vec<Change>> {
+    let mut rows = tracked.split(|&byte| byte == 0).peekable();
     let mut changes = Vec::new();
     let mut indices = HashMap::new();
-    while rows.peek().is_some_and(|row| row.starts_with(':')) {
+    while rows.peek().is_some_and(|row| row.starts_with(b":")) {
         let row = rows.next().unwrap();
-        let status = row
-            .rsplit(' ')
-            .next()
-            .ok_or("Unexpected Git diff output.")?;
-        let path = rows.next().ok_or("Missing Git diff path.")?;
-        let (path, kind) = match status.as_bytes().first() {
-            Some(b'R') => (
-                rows.next().ok_or("Missing Git move destination.")?,
-                ChangeKind::Moved { from: path.into() },
-            ),
-            Some(b'A') => (path, ChangeKind::Added),
-            Some(b'D') => (path, ChangeKind::Removed),
-            Some(b'U') => (path, ChangeKind::Conflicted),
-            Some(b'M' | b'T') => (path, ChangeKind::Modified),
+        let header = std::str::from_utf8(&row[1..]).map_err(|_| "Invalid Git diff header.")?;
+        let mut fields = header.split(' ');
+        let [
+            Some(before),
+            Some(after),
+            Some(old_id),
+            Some(new_id),
+            Some(change),
+        ] = std::array::from_fn(|_| fields.next())
+        else {
+            return Err("Incomplete Git diff header.".into());
+        };
+        let status = change.as_bytes().first();
+        let old = rows.next().ok_or("Missing Git diff path.")?;
+        let new = if status == Some(&b'R') {
+            rows.next().ok_or("Missing Git move destination.")?
+        } else {
+            old
+        };
+        // Match numstat by raw destination so escaped display names never become Git arguments.
+        let (Ok(source), Ok(path)) = (std::str::from_utf8(old), std::str::from_utf8(new)) else {
+            let Some(details) = comparison.as_deref_mut() else {
+                return Err("Git returned a non-UTF-8 path.".into());
+            };
+            details.unavailable.push(if new == old {
+                old.escape_ascii().to_string()
+            } else {
+                format!("{} → {}", old.escape_ascii(), new.escape_ascii())
+            });
+            indices.insert(new, None);
+            continue;
+        };
+        if let Some(details) = comparison.as_deref_mut() {
+            // Git can report R100 for a file whose lines were reordered.
+            if status == Some(&b'R') && old_id == new_id {
+                details.exact_moves.insert(
+                    path.to_owned(),
+                    format!("Renamed from {source} without content changes."),
+                );
+            }
+            if let Some(mode) = comparison_mode(before, after) {
+                details.file_modes.insert(path.to_owned(), mode);
+            }
+        }
+        let kind = match status {
+            Some(b'R') => ChangeKind::Moved {
+                from: source.into(),
+            },
+            Some(b'A') => ChangeKind::Added,
+            Some(b'D') => ChangeKind::Removed,
+            Some(b'U') => ChangeKind::Conflicted,
+            Some(b'M' | b'T') => ChangeKind::Modified,
             _ => return Err("Unexpected Git change status.".into()),
         };
-        indices.insert(path, changes.len());
+        indices.insert(new, Some(changes.len()));
         changes.push(Change {
             path: path.into(),
             untracked: false,
@@ -659,7 +868,10 @@ pub(super) fn changes(
     }
     let mut counted = HashSet::new();
     while let Some(row) = rows.next() {
-        let mut fields = row.splitn(3, '\t');
+        if row.is_empty() && rows.peek().is_none() {
+            break;
+        }
+        let mut fields = row.splitn(3, |&b| b == b'\t');
         let added = fields.next().ok_or("Missing Git additions.")?;
         let removed = fields.next().ok_or("Missing Git deletions.")?;
         let mut path = fields.next().ok_or("Missing Git count path.")?;
@@ -667,21 +879,30 @@ pub(super) fn changes(
             rows.next().ok_or("Missing Git move source.")?;
             path = rows.next().ok_or("Missing Git move destination.")?;
         }
-        let index = *indices
+        let Some(index) = *indices
             .get(path)
-            .ok_or("Git counts have no matching file.")?;
+            .ok_or("Git counts have no matching file.")?
+        else {
+            continue;
+        };
         counted.insert(path);
-        changes[index].counts = if added == "-" || removed == "-" {
+        changes[index].counts = if added == b"-" || removed == b"-" {
             None
         } else {
+            let count = |bytes| {
+                std::str::from_utf8(bytes)
+                    .ok()
+                    .and_then(|s| s.parse().ok())
+                    .ok_or("Invalid Git line count.")
+            };
             Some(LineCounts {
-                added: added.parse().map_err(|_| "Invalid Git additions.")?,
-                removed: removed.parse().map_err(|_| "Invalid Git deletions.")?,
+                added: count(added)?,
+                removed: count(removed)?,
             })
         };
     }
     for path in conflicts {
-        if let Some(index) = indices.get(path) {
+        if let Some(Some(index)) = indices.get(path.as_bytes()) {
             changes[*index].kind = ChangeKind::Conflicted;
         } else {
             changes.push(Change {
@@ -692,10 +913,12 @@ pub(super) fn changes(
             });
         }
     }
-    // Raw rows can include files whose staged and unstaged edits cancel out.
-    changes.retain(|change| {
-        counted.contains(change.path.as_str()) || change.kind == ChangeKind::Conflicted
-    });
+    // Only the worktree can include staged and unstaged edits that cancel out.
+    if comparison.is_none() {
+        changes.retain(|change| {
+            counted.contains(change.path.as_bytes()) || change.kind == ChangeKind::Conflicted
+        });
+    }
     changes.extend(untracked.iter().map(|path| Change {
         path: (*path).into(),
         untracked: true,

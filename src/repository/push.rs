@@ -1,6 +1,6 @@
 use std::path::Path;
 
-use super::{Change, Repository, Result, console::stderr_excerpt, git};
+use super::{CommitChanges, Repository, Result, console::stderr_excerpt};
 
 const PAGE: usize = 100;
 const HEADS: &str = "refs/heads/";
@@ -65,12 +65,6 @@ impl PushPreview {
             vec![self.tip.clone()]
         }
     }
-}
-
-pub(crate) struct PushChanges {
-    from: String,
-    to: String,
-    pub(crate) files: Vec<Change>,
 }
 
 impl Repository {
@@ -230,7 +224,7 @@ impl Repository {
         &self,
         preview: &PushPreview,
         commit: Option<&OutgoingCommit>,
-    ) -> Result<PushChanges> {
+    ) -> Result<CommitChanges> {
         let (from, to) = match commit {
             Some(commit) => (commit.parent.as_str(), commit.id.as_str()),
             None => (
@@ -242,24 +236,7 @@ impl Repository {
                 preview.tip.as_str(),
             ),
         };
-        let from = if from.is_empty() {
-            self.diff_base("(initial)")?
-        } else {
-            from.to_owned()
-        };
-        let mut args = vec!["diff", "--raw", "--numstat", "-z", "-M"];
-        args.extend_from_slice(git::DIFF_OPTIONS);
-        args.extend_from_slice(&[&from, to, "--"]);
-        let files = git::changes(&self.run(&args, &[0])?, &[], &[])?;
-        Ok(PushChanges {
-            from,
-            to: to.into(),
-            files,
-        })
-    }
-
-    pub(crate) fn push_patch(&self, changes: &PushChanges, file: &Change) -> Result<String> {
-        self.patch_between(file, &[&changes.from, &changes.to])
+        self.commit_changes((!from.is_empty()).then_some(from), to)
     }
 
     pub(crate) fn push_branch(&self, preview: &PushPreview, set_upstream: bool) -> Result<()> {
@@ -313,25 +290,9 @@ impl Repository {
             return Err("Switch to a local branch to push.".into());
         }
         let tip = self
-            .push_oid(reference)?
+            .commit_at(reference)?
             .ok_or("Commit to this branch before pushing.")?;
         Ok((reference.into(), tip))
-    }
-
-    fn push_oid(&self, reference: &str) -> Result<Option<String>> {
-        let revision = format!("{reference}^{{commit}}");
-        let output = self.run(
-            &[
-                "rev-parse",
-                "--verify",
-                "--quiet",
-                "--end-of-options",
-                &revision,
-            ],
-            &[0, 1],
-        )?;
-        let id = String::from_utf8(output).map_err(|_| "Git returned an invalid commit ID.")?;
-        Ok((!id.is_empty()).then(|| id.trim_end().to_owned()))
     }
 
     fn push_config(&self, key: &str) -> Result<Vec<String>> {
@@ -360,7 +321,7 @@ impl Repository {
         let specs = self.push_config(&format!("remote.{remote}.fetch"))?;
         let tip = if fetch_url == urls {
             match tracking_ref(&specs, &dest) {
-                Some(reference) => self.push_oid(&reference)?,
+                Some(reference) => self.commit_at(&reference)?,
                 None => None,
             }
         } else {

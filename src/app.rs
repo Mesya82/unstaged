@@ -2,8 +2,10 @@ mod branches;
 mod changes_view;
 mod comments;
 mod commit;
+mod comparison;
 mod diff;
 mod git_console;
+mod history;
 mod language_settings;
 mod navigation;
 mod push;
@@ -77,6 +79,8 @@ struct Review {
     branches: BranchPicker,
     commit: CommitView,
     push: PushView,
+    comparison: comparison::Comparison,
+    history: Option<history::History>,
     remote_sync: RemoteSync,
 }
 
