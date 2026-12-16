@@ -163,7 +163,18 @@ fn open_review_window(
     };
     open_window(options, cx, move |window, cx| {
         window.set_window_title(APP_TITLE);
-        let review = cx.new(|cx| Review::new(history, startup, cx));
+        let review = cx.new(|cx| {
+            cx.observe_window_activation(window, |view: &mut Review, window, cx| {
+                if window.is_window_active()
+                    && view.worktree.repo.is_some()
+                    && !view.worktree.is_scanning()
+                {
+                    view.load_recent_folders(cx);
+                }
+            })
+            .detach();
+            Review::new(history, startup, cx)
+        });
         let mut previous_directory = None;
         window
             .observe(&review, cx, move |review, window, cx| {

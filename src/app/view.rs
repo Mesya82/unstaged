@@ -53,7 +53,7 @@ impl Render for Review {
                     .then(|| div().font_semibold().child("Unstaged")),
             )
             .children(self.worktree.repo.is_some().then(|| {
-                self.open_folder_button(cx)
+                self.folder_actions(cx)
                     .when(compact_header, |button| button.small())
             }))
             .children(self.worktree.repo.is_some().then(|| {
@@ -92,14 +92,25 @@ impl Render for Review {
             }))
             .children(self.worktree.repo.iter().map(|repo| {
                 let label = repo.label();
+                let display = if compact_header {
+                    let name = repo
+                        .directory
+                        .file_name()
+                        .unwrap_or(repo.directory.as_os_str());
+                    format!("{} · {}", name.to_string_lossy(), repo.environment_label())
+                } else {
+                    label.clone()
+                };
                 div()
                     .id("worktree-environment")
                     .flex_1()
                     .min_w_0()
-                    .truncate()
+                    .overflow_hidden()
+                    .whitespace_nowrap()
+                    .text_ellipsis_middle()
                     .text_sm()
                     .text_color(theme.muted_foreground)
-                    .child(label.clone())
+                    .child(display)
                     .tooltip(move |window, cx| Tooltip::new(label.clone()).build(window, cx))
             }))
             .child(
@@ -126,7 +137,17 @@ impl Render for Review {
                 }),
             );
 
-        let worktree = self.worktree_view(window, narrow_review, compact_toolbar, cx);
+        let worktree = if self.worktree.switching {
+            div()
+                .size_full()
+                .flex()
+                .justify_center()
+                .items_center()
+                .child("Opening worktree…")
+                .into_any_element()
+        } else {
+            self.worktree_view(window, narrow_review, compact_toolbar, cx)
+        };
         div()
             .size_full()
             .flex()
@@ -134,6 +155,31 @@ impl Render for Review {
             .bg(theme.background)
             .text_color(theme.foreground)
             .child(header)
+            .children(self.worktree.open_error.as_ref().map(|(error, failure)| {
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .px_3()
+                    .py_1()
+                    .border_b_1()
+                    .border_color(theme.border)
+                    .bg(theme.danger.opacity(0.06))
+                    .text_sm()
+                    .child(div().flex_1().min_w_0().child(error.clone()))
+                    .children(failure.map(|id| self.git_attempt_link(id, cx)))
+                    .child(
+                        Button::new("dismiss-folder-error")
+                            .ghost()
+                            .small()
+                            .icon(IconName::Close)
+                            .accessibility_label("Dismiss folder error")
+                            .on_click(cx.listener(|view, _, _, cx| {
+                                view.worktree.open_error = None;
+                                cx.notify();
+                            })),
+                    )
+            }))
             .child(
                 div()
                     .relative()
@@ -142,8 +188,10 @@ impl Render for Review {
                     .min_h_0()
                     .child(worktree)
                     .children(
-                        (self.history.is_none() && self.show_review_panel())
-                            .then(|| self.review_panel(narrow_review, cx)),
+                        (!self.worktree.switching
+                            && self.history.is_none()
+                            && self.show_review_panel())
+                        .then(|| self.review_panel(narrow_review, cx)),
                     ),
             )
             .children(

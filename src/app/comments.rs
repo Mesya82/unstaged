@@ -140,7 +140,7 @@ impl Review {
         }
     }
 
-    pub(super) fn reset_notes(&mut self, cx: &mut Context<Self>) -> bool {
+    pub(super) fn can_leave_notes(&mut self, cx: &mut Context<Self>) -> bool {
         if self.notes.saving
             || self
                 .notes
@@ -154,7 +154,6 @@ impl Review {
             cx.notify();
             return false;
         }
-        self.notes = ReviewNotes::default();
         true
     }
 

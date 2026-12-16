@@ -11,7 +11,8 @@ The preview focuses on reviewing changes and handing feedback to coding agents. 
 - Show up to 20 successfully opened Git worktrees, most recent first. Each row shows the folder name and path, with the distro name for WSL. Use the resolved worktree root so opening a subfolder or using either WSL share alias updates the same entry. Keep linked worktrees and the same Linux path in different distros as separate entries.
 - Click a row or press Enter on the focused row to open it in **Changes**, including when the worktree is clean. Show opening progress while Git runs. A folder passed on the command line opens directly. Both entry points and the folder picker update recency after a successful open.
 - Load the list from local app data off the UI thread. Git, folder availability checks, and WSL startup for an entry happen when the user opens it. The list persists across restarts and executable replacement.
-- Offer **Remove from recent** on every entry. This removes its saved shortcut. If a folder is unavailable or fails to open, stay on the start screen, show the reason, and let the user retry or choose another folder.
+- On the start screen, offer **Remove from recent** on every entry. This removes its saved shortcut. If a folder fails to open from the start screen, stay there, show the reason, and let the user retry or choose another folder.
+- In Changes or History, use the arrow beside **Open folder** to choose a recent folder in the same window. Click an entry or use the arrow keys and Enter. Escape cancels. A failed open keeps the current review and shows the reason. A successful open switches to **Changes** and moves the folder to the top. The same safeguards apply as for **Open folder**.
 - Remember the sidebar width for each worktree in local app data. Changes and History share the divider. Start at 272 pixels and limit the displayed width to fit the window. Restore the preferred width when space allows.
 
 ## Review workflow

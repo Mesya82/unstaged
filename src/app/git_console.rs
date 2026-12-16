@@ -261,15 +261,19 @@ impl Review {
     }
 
     pub(super) fn git_failure_link(&self, cx: &Context<Self>) -> Option<Button> {
-        self.worktree.git_failure.map(|id| {
-            Button::new("view-git-failure")
-                .link()
-                .small()
-                .label("View in Git Console")
-                .on_click(cx.listener(move |view, _, _, cx| {
-                    view.show_git_attempt(id, cx);
-                }))
-        })
+        self.worktree
+            .git_failure
+            .map(|id| self.git_attempt_link(id, cx))
+    }
+
+    pub(super) fn git_attempt_link(&self, id: u64, cx: &Context<Self>) -> Button {
+        Button::new(("view-git-failure", id))
+            .link()
+            .small()
+            .label("View in Git Console")
+            .on_click(cx.listener(move |view, _, _, cx| {
+                view.show_git_attempt(id, cx);
+            }))
     }
 
     pub(super) fn show_git_attempt(&mut self, id: u64, cx: &mut Context<Self>) {

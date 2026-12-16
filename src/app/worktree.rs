@@ -16,6 +16,8 @@ pub(super) struct Worktree {
     pub(super) repo: Option<Repository>,
     pub(super) changes: Arc<[Change]>,
     scan: Option<Task<()>>,
+    pub(super) switching: bool,
+    pub(super) open_error: Option<(String, Option<u64>)>,
     pub(super) sidebar_width: Option<Pixels>,
     pub(super) width_save: Option<Task<()>>,
     pub(super) stale: bool,
@@ -75,18 +77,12 @@ impl Review {
         if !self.can_open_folder() {
             return;
         }
-        if !self.reset_notes(cx) {
+        if !self.can_leave_notes(cx) {
             self.close_history();
             return;
         }
-        self.revoke_navigation();
-        self.commit = Default::default();
-        self.dismiss_remote_dialogs(cx);
-        self.remote_sync = Default::default();
-        self.worktree.repo = None;
-        self.diff.current = None;
-        self.worktree.changes = Arc::default();
-        self.prepare_scan();
+        self.worktree.switching = self.worktree.repo.is_some();
+        self.worktree.open_error = None;
         let action = self.git_console.history.action("Open folder", false);
         let worker_action = action.clone();
         self.load_worktree(move || scan(worker_action), action, None, true, cx);
@@ -167,6 +163,7 @@ impl Review {
         self.remote_sync.cancel_status_read();
         self.commit.cancel_reads();
         self.diff.cancel_file_load();
+        self.worktree.open_error = None;
         self.worktree.message = None;
         self.worktree.git_failure = None;
         self.navigation.clear_destination();
@@ -208,8 +205,15 @@ impl Review {
                 .await;
             let _ = view.update(cx, |view, cx| {
                 view.worktree.scan = None;
+                let switching = std::mem::take(&mut view.worktree.switching);
                 let branch_write = view.worktree.branch_progress.take().is_some();
                 if let Some((recent, width)) = recent {
+                    view.revoke_navigation();
+                    view.notes = Default::default();
+                    view.commit = Default::default();
+                    view.dismiss_remote_dialogs(cx);
+                    view.remote_sync = Default::default();
+                    view.prepare_scan();
                     view.worktree.sidebar_width = width;
                     view.recent.apply(recent);
                 }
@@ -237,6 +241,12 @@ impl Review {
                         }
                         view.reload_notes(cx);
                         view.reload_remote_status(cx);
+                    }
+                    Err(error) if switching => {
+                        view.worktree.open_error = Some((error, failure));
+                        view.reload_remote_status(cx);
+                        cx.notify();
+                        return;
                     }
                     Err(error) => {
                         if branch_write {
