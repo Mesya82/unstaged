@@ -1,7 +1,7 @@
 use gpui_kit::{
     base::{Disableable as _, StyledExt as _},
     component::{
-        IconName, Sizable as _,
+        IconName, ResizableState, Sizable as _,
         button::{Button, ButtonVariants as _},
         diff::{Diff, DiffDecoration, DiffLinePosition, DiffLineRange, DiffMode, DiffSide},
         h_resizable, resizable_panel,
@@ -430,14 +430,27 @@ impl Review {
             } else {
                 window_width
             };
-            let min = px(208.).min(available * 0.4);
-            let max = (available * 0.6).min((available - px(392.)).max(min));
-            let panes = h_resizable("worktree-panes")
+            let (width, range) =
+                super::sidebar_width::layout(self.worktree.sidebar_width, available);
+            // GPUI caches the first measured size, even if the window temporarily limits it.
+            let panes = h_resizable(("worktree-panes", f32::from(width).to_bits() as usize))
+                .on_resize(
+                    cx.listener(move |view, state: &Entity<ResizableState>, window, cx| {
+                        let resized = state.read(cx).sizes()[0];
+                        if super::sidebar_width::divider_moved(
+                            width,
+                            resized,
+                            window.scale_factor(),
+                        ) {
+                            view.remember_sidebar_width(resized, cx);
+                        }
+                    }),
+                )
                 .child(
                     resizable_panel()
-                        .size(px(272.))
+                        .size(width)
                         .fixed()
-                        .size_range(min..max)
+                        .size_range(range)
                         .child(sidebar),
                 )
                 .child(resizable_panel().child(diff));

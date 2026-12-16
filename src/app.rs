@@ -11,6 +11,7 @@ mod navigation;
 mod push;
 mod recent_folders;
 mod remote_sync;
+mod sidebar_width;
 mod view;
 mod worktree;
 
