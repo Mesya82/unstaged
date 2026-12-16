@@ -2,7 +2,7 @@ use std::{collections::BTreeSet, path::Path};
 
 use sha2::{Digest as _, Sha256};
 
-use super::{BranchHead, Change, ChangeKind, OUTDATED, Repository, Result, git};
+use super::{BranchHead, Change, ChangeKind, GitOperation, OUTDATED, Repository, Result, git};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum IndexSide {
@@ -10,9 +10,23 @@ pub(crate) enum IndexSide {
     Unstaged,
 }
 
+#[derive(Debug)]
+pub(crate) struct IndexPatch {
+    pub(crate) text: String,
+    pub(crate) conflict: Option<ConflictSources>,
+}
+
+#[derive(Debug)]
+pub(crate) struct ConflictSources {
+    pub(crate) working: String,
+    pub(crate) ours: String,
+    pub(crate) theirs: String,
+}
+
 pub(crate) struct CommitIndex {
     pub(crate) head: BranchHead,
-    pub(crate) conflicts: bool,
+    pub(crate) conflicts: usize,
+    pub(crate) operation: Option<GitOperation>,
     base: String,
     staged_digest: [u8; 32],
     staged: Vec<Change>,
@@ -67,7 +81,8 @@ impl Repository {
         }
         Ok(CommitIndex {
             head,
-            conflicts: !conflicts.is_empty(),
+            conflicts: conflicts.len(),
+            operation: self.operation()?,
             base,
             staged_digest,
             staged,
@@ -99,7 +114,10 @@ impl Repository {
         index: &CommitIndex,
         side: IndexSide,
         change: &Change,
-    ) -> Result<String> {
+    ) -> Result<IndexPatch> {
+        if change.kind == ChangeKind::Conflicted {
+            return self.conflict_patch(&change.path);
+        }
         let verify_index = || -> Result<()> {
             let actual: [u8; 32] =
                 Sha256::digest(self.index_diff(IndexSide::Staged, &index.base)?).into();
@@ -131,7 +149,10 @@ impl Repository {
             return Err(OUTDATED.into());
         }
         verify_index()?;
-        Ok(patch)
+        Ok(IndexPatch {
+            text: patch,
+            conflict: None,
+        })
     }
 
     pub(crate) fn edit_index(
@@ -160,7 +181,10 @@ impl Repository {
         let (side, changes) = match edit {
             IndexEdit::Files(side, changes) => (side, changes),
             IndexEdit::Commit(message) => {
-                if actual.conflicts || actual.staged.is_empty() {
+                if actual.operation.is_some() {
+                    return Err("Finish the merge or rebase in Git before committing.".into());
+                }
+                if actual.conflicts != 0 || actual.staged.is_empty() {
                     return Err("Resolve all conflicts and stage the files to commit first.".into());
                 }
                 if message.trim().is_empty() || message.contains('\0') {

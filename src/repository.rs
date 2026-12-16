@@ -55,9 +55,9 @@ impl Change {
 }
 
 pub(crate) use branches::{BranchCatalog, BranchHead, BranchOperation, LocalBranch};
-pub(crate) use commit::{CommitIndex, IndexEdit, IndexSide};
+pub(crate) use commit::{CommitIndex, ConflictSources, IndexEdit, IndexSide};
 pub(crate) use console::{GitAction, GitHistory};
-pub(crate) use git::CommitChanges;
+pub(crate) use git::{CommitChanges, GitOperation};
 pub(crate) use history::{HISTORY_PAGE_SIZE, HistoryCommit};
 pub(crate) use push::{OutgoingCommit, PushPreview};
 pub(crate) use remotes::{

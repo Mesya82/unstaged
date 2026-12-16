@@ -155,6 +155,9 @@ impl Render for Review {
             .bg(theme.background)
             .text_color(theme.foreground)
             .child(header)
+            .when(!self.worktree.switching && self.history.is_none(), |root| {
+                root.children(self.resolution_banner(cx))
+            })
             .children(self.worktree.open_error.as_ref().map(|(error, failure)| {
                 div()
                     .flex()
@@ -205,8 +208,8 @@ impl Render for Review {
 
 impl Review {
     fn worktree_view(
-        &self,
-        window: &Window,
+        &mut self,
+        window: &mut Window,
         narrow_review: bool,
         compact_toolbar: bool,
         cx: &Context<Self>,
@@ -217,7 +220,7 @@ impl Review {
         } else if self.worktree.repo.is_none() {
             self.recent_folders_view(cx).into_any_element()
         } else if !self.commit.reviewing {
-            self.staging_diff(cx).into_any_element()
+            self.staging_diff(window, cx).into_any_element()
         } else if let Some(source) = &self.navigation.source {
             let location = format!(
                 "{} · Line {}",

@@ -106,7 +106,10 @@ run_request() {
             ;;
         git_state)
             for state in "${arguments[@]:1}"; do
-                [[ -e "${arguments[0]}/$state" ]] && return 0
+                if [[ -e "${arguments[0]}/$state" ]]; then
+                    printf '%s' "$state"
+                    return
+                fi
             done
             return 44
             ;;
