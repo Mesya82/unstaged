@@ -694,7 +694,12 @@ impl Review {
                         } else {
                             "Create branch"
                         })
-                        .disabled(name.is_empty() || exists || needs_start)
+                        .disabled(
+                            name.is_empty()
+                                || exists
+                                || needs_start
+                                || (switch && catalog.switch_blocked),
+                        )
                         .on_click(move |_, window, cx| {
                             let name = inputs.name.read(cx).value().to_string();
                             let start = inputs
@@ -931,6 +936,11 @@ fn local_branch_actions(
             }),
         );
     }
+    let hint = if catalog.switch_blocked {
+        "Finish the Git operation and resolve conflicts before switching branches"
+    } else {
+        "Compatible edits carry over when switching branches"
+    };
     let switch_view = view.clone();
     let switch_branch = branch.clone();
     let switch_label = format!("Switch to {}", branch.name);
@@ -950,11 +960,9 @@ fn local_branch_actions(
                 .whitespace_nowrap()
                 .text_ellipsis_middle()
                 .child(label.clone())
-                .tooltip(move |window, cx| {
-                    Tooltip::new("Compatible edits carry over when switching branches")
-                        .build(window, cx)
-                })
+                .tooltip(move |window, cx| Tooltip::new(hint).build(window, cx))
         })
+        .disabled(catalog.switch_blocked)
         .accessibility_label(switch_label)
         .on_click(move |_, window, cx| {
             let branch = switch_branch.clone();

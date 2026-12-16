@@ -58,6 +58,7 @@ pub(crate) struct LocalBranch {
 
 #[derive(Debug)]
 pub(crate) struct BranchCatalog {
+    pub(crate) switch_blocked: bool,
     pub(crate) head: BranchHead,
     pub(crate) locals: Vec<LocalBranch>,
     pub(crate) remotes: Vec<RemoteBranch>,
@@ -164,7 +165,7 @@ impl Repository {
             ],
             &[0],
         )?;
-        let (oid, name, _, _) = git::status(&status)?;
+        let (oid, name, _, conflicts) = git::status(&status)?;
         let head = self.branch_head(oid, name)?;
         let worktrees = self.run(&["worktree", "list", "--porcelain", "-z"], &[0])?;
         let mut elsewhere = self.linked_branches(&worktrees)?;
@@ -216,6 +217,7 @@ impl Repository {
             }
         }
         Ok(BranchCatalog {
+            switch_blocked: !conflicts.is_empty() || self.operation()?.is_some(),
             head,
             locals,
             remotes,
@@ -274,6 +276,18 @@ impl Repository {
         if expected.head != actual.head {
             return Err(
                 "HEAD changed since the branch picker opened. Reopen it and try again.".into(),
+            );
+        }
+
+        if actual.switch_blocked
+            && matches!(
+                operation,
+                BranchOperation::Switch(_) | BranchOperation::Create { switch: true, .. }
+            )
+        {
+            return Err(
+                "Resolve conflicts and finish the current Git operation before switching branches."
+                    .into(),
             );
         }
 

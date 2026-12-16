@@ -149,7 +149,7 @@ impl Review {
                     .items_center()
                     .justify_between()
                     .gap_1()
-                    .child(self.branch_button(repo, cx))
+                    .child(div().flex_1().min_w_0().child(self.branch_button(repo, cx)))
                     .child(actions),
             )
             .when(counts.is_none(), |panel| {

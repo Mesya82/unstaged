@@ -1,3 +1,5 @@
+mod conflicts;
+
 use std::{collections::BTreeSet, ops::Range, sync::Arc};
 
 use gpui_kit::{
@@ -13,7 +15,9 @@ use gpui_kit::{
     *,
 };
 
-use crate::repository::{ChangeKind, CommitIndex, IndexEdit, IndexSide, OUTDATED};
+use crate::repository::{
+    Change, ChangeKind, CommitIndex, GitOperation, IndexEdit, IndexSide, OUTDATED,
+};
 
 use super::{
     Review,
@@ -34,9 +38,12 @@ pub(super) struct CommitView {
     scan: Option<Task<()>>,
     index_error: Option<String>,
     pub(super) diff: Option<Entity<DiffState>>,
+    conflicts: conflicts::Conflicts,
     diff_task: Option<Task<()>>,
     diff_error: Option<String>,
     write: Option<Task<()>>,
+    terminal: Option<Task<()>>,
+    terminal_error: Option<String>,
     progress: Option<&'static str>,
     write_error: Option<String>,
     success: Option<String>,
@@ -51,6 +58,7 @@ impl CommitView {
         self.scan = None;
         self.diff_task = None;
         self.diff = None;
+        self.conflicts = Default::default();
         self.diff_error = None;
     }
 
@@ -60,9 +68,13 @@ impl CommitView {
             .map_or(0, |index| index.changes(side).len())
     }
 
-    fn selected_path(&self) -> Option<&str> {
+    fn selected_change(&self) -> Option<&Change> {
         let (side, row) = self.selected?;
-        Some(&self.index.as_ref()?.changes(side).get(row)?.path)
+        self.index.as_ref()?.changes(side).get(row)
+    }
+
+    fn selected_path(&self) -> Option<&str> {
+        Some(&self.selected_change()?.path)
     }
 
     fn select_one(&mut self, selected: Option<(IndexSide, usize)>) {
@@ -240,6 +252,7 @@ impl Review {
         };
         self.commit.cancel_reads();
         self.commit.index_error = None;
+        self.commit.terminal_error = None;
         let action = self.git_console.history.action("Read commit index", false);
         let repo = repo.with_git_action(action.clone());
         self.commit.scan = Some(cx.spawn(async move |view, cx| {
@@ -314,6 +327,7 @@ impl Review {
             return;
         }
         self.commit.diff = None;
+        self.commit.conflicts = Default::default();
         self.commit.diff_task = None;
         self.commit.diff_error = None;
         let (Some((side, row)), Some(index), Some(repo)) = (
@@ -326,11 +340,6 @@ impl Review {
         let Some(change) = index.changes(side).get(row).cloned() else {
             return;
         };
-        if change.kind == ChangeKind::Conflicted {
-            self.commit.diff_error =
-                Some("Resolve this file’s conflict in Git, then refresh.".into());
-            return;
-        }
         let action = self.git_console.history.action("Open index diff", false);
         let repo = repo.with_git_action(action.clone());
         let catalog = self.languages.catalog.clone();
@@ -340,16 +349,24 @@ impl Review {
                 .spawn(async move {
                     repo.index_patch(&index, side, &change)
                         .and_then(|patch| {
-                            if patch.is_empty() {
+                            if patch.text.is_empty() {
                                 return Err(OUTDATED.into());
                             }
-                            DiffFile::parse(&patch)
+                            DiffFile::parse(&patch.text)
                                 .map_err(|error| error.to_string())
                                 .map(|files| {
-                                    files
+                                    let blocks = files
+                                        .first()
+                                        .zip(patch.conflict)
+                                        .map(|(file, source)| {
+                                            conflicts::Conflicts::load(file, source)
+                                        })
+                                        .unwrap_or_default();
+                                    let files = files
                                         .into_iter()
                                         .map(|file| highlight(file, &repo, &catalog))
-                                        .collect::<Vec<_>>()
+                                        .collect::<Vec<_>>();
+                                    (files, blocks)
                                 })
                         })
                         .inspect_err(|error| {
@@ -362,15 +379,17 @@ impl Review {
             let _ = view.update(cx, |view, cx| {
                 view.commit.diff_task = None;
                 match result {
-                    Ok(files) => {
+                    Ok((files, blocks)) => {
                         let mode = view.diff.mode;
                         let diff = cx.new(|cx| {
                             let mut diff = DiffState::new([], cx).with_mode(mode);
                             diff.set_files(files, cx);
+                            blocks.reveal(&mut diff, cx);
                             diff
                         });
                         cx.observe(&diff, |_, _, cx| cx.notify()).detach();
                         view.commit.diff = Some(diff);
+                        view.commit.conflicts = blocks;
                     }
                     Err(error) => view.commit.diff_error = Some(error),
                 }
@@ -449,15 +468,86 @@ impl Review {
         .min_h_0()
     }
 
+    fn open_terminal(&mut self, cx: &mut Context<Self>) {
+        let Some(repo) = self.worktree.repo.clone() else {
+            return;
+        };
+        self.commit.terminal_error = None;
+        self.commit.terminal = Some(cx.spawn(async move |view, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move { repo.open_terminal() })
+                .await;
+            let _ = view.update(cx, |view, cx| {
+                view.commit.terminal = None;
+                view.commit.terminal_error = result.err();
+                cx.notify();
+            });
+        }));
+        cx.notify();
+    }
+
+    pub(super) fn resolution_banner(&self, cx: &Context<Self>) -> Option<Stateful<Div>> {
+        let index = self.commit.index.as_ref()?;
+        let title = resolution_title(index.operation, index.conflicts)?;
+        let guidance = match (index.conflicts, index.operation) {
+            (0, Some(GitOperation::Merge)) => "Finish the merge in Git, then refresh.",
+            (0, Some(GitOperation::Rebase)) => "Continue the rebase in Git, then refresh.",
+            _ => "Resolve and stage the files in Git, then refresh.",
+        };
+        let message = self.commit.terminal_error.as_deref().unwrap_or(guidance);
+        let theme = cx.theme();
+        Some(
+            div()
+                .id("git-resolution")
+                .flex()
+                .items_center()
+                .gap_3()
+                .px_3()
+                .py_2()
+                .border_b_1()
+                .border_color(theme.border)
+                .bg(if self.commit.terminal_error.is_some() {
+                    theme.danger.opacity(0.06)
+                } else {
+                    theme.warning.opacity(0.1)
+                })
+                .text_sm()
+                .child(
+                    Icon::new(gpui_kit::assets::IconName::CircleAlert)
+                        .size(px(16.))
+                        .flex_shrink_0(),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .flex()
+                        .flex_wrap()
+                        .gap_x_3()
+                        .child(div().font_semibold().child(title))
+                        .child(div().min_w_0().max_w_full().child(message.to_owned())),
+                )
+                .child(
+                    Button::new("open-terminal")
+                        .small()
+                        .label("Open terminal")
+                        .tooltip("Open a terminal in this worktree")
+                        .disabled(self.commit_busy() || self.commit.terminal.is_some())
+                        .on_click(cx.listener(|view, _, _, cx| view.open_terminal(cx))),
+                ),
+        )
+    }
+
     pub(super) fn commit_footer(&self, window: &Window, cx: &Context<Self>) -> Div {
         let theme = cx.theme();
         let staged = self.commit.count(IndexSide::Staged);
         let busy = self.commit_busy();
-        let conflicts = self
+        let resolving = self
             .commit
             .index
             .as_ref()
-            .is_some_and(|index| index.conflicts);
+            .is_some_and(|index| index.conflicts > 0 || index.operation.is_some());
         let mut footer = div()
             .flex_shrink_0()
             .flex()
@@ -518,7 +608,7 @@ impl Review {
                 } else {
                     "Commit"
                 })
-                .disabled(self.commit_write_blocked() || conflicts || staged == 0 || !has_message)
+                .disabled(self.commit_write_blocked() || resolving || staged == 0 || !has_message)
                 .on_click(cx.listener(move |view, _, window, cx| {
                     let message = input.read(cx).text().to_string();
                     if !message.trim().is_empty() {
@@ -529,7 +619,7 @@ impl Review {
             Button::new("toggle-commit-message")
                 .label("Commit…")
                 .aria_expanded(false)
-                .disabled(busy || staged == 0 || conflicts)
+                .disabled(busy || staged == 0 || resolving)
                 .on_click(cx.listener(|view, _, window, cx| view.open_commit_message(window, cx)))
         };
         let status = div()
@@ -556,12 +646,49 @@ impl Review {
         )
     }
 
-    pub(super) fn staging_diff(&self, cx: &Context<Self>) -> Div {
+    pub(super) fn staging_diff(&mut self, window: &mut Window, cx: &Context<Self>) -> Div {
+        // The pinned header's height is only known after the first layout.
+        if std::mem::take(&mut self.commit.conflicts.initial_scroll) {
+            cx.on_next_frame(window, |view, _, cx| {
+                if let Some(diff) = &view.commit.diff {
+                    diff.update(cx, |state, cx| view.commit.conflicts.reveal(state, cx));
+                }
+            });
+        }
         let theme = cx.theme();
-        let comparison = match self.commit.selected {
-            Some((IndexSide::Staged, _)) => "HEAD → Index",
-            Some((IndexSide::Unstaged, _)) => "Index → Working tree",
-            None => "Staging",
+        let conflict = self
+            .commit
+            .selected_change()
+            .filter(|change| change.kind == ChangeKind::Conflicted);
+        let comparison = div().flex_1().min_w_0().truncate().text_sm();
+        let comparison = if let Some(index) =
+            self.commit.index.as_ref().filter(|_| conflict.is_some())
+        {
+            let (ours, theirs) = self.commit.conflicts.labels(index);
+            let side = |id: &'static str, color: Hsla, label: String| {
+                div()
+                    .id(id)
+                    .min_w_0()
+                    .truncate()
+                    .text_color(color.blend(theme.foreground.opacity(0.45)))
+                    .child(label.clone())
+                    .tooltip(move |window, cx| {
+                        gpui_kit::component::tooltip::Tooltip::new(label.clone()).build(window, cx)
+                    })
+            };
+            comparison
+                .flex()
+                .gap_3()
+                .child(side("ours", theme.danger, format!("− {ours}")))
+                .child(side("theirs", theme.success, format!("+ {theirs}")))
+        } else {
+            comparison
+                .text_color(theme.muted_foreground)
+                .child(match self.commit.selected {
+                    Some((IndexSide::Staged, _)) => "HEAD → Index",
+                    Some((IndexSide::Unstaged, _)) => "Index → Working tree",
+                    None => "Staging",
+                })
         };
         let hint = self
             .commit
@@ -582,14 +709,7 @@ impl Review {
             .write_error
             .as_deref()
             .or(self.commit.index_error.as_deref())
-            .or(self.worktree.message.as_deref())
-            .or_else(|| {
-                self.commit
-                    .index
-                    .as_ref()
-                    .is_some_and(|index| index.conflicts)
-                    .then_some("Resolve conflicts in Git before committing.")
-            });
+            .or(self.worktree.message.as_deref());
         div()
             .size_full()
             .min_w_0()
@@ -606,15 +726,10 @@ impl Review {
                     .gap_2()
                     .border_b_1()
                     .border_color(theme.border)
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .truncate()
-                            .text_sm()
-                            .text_color(theme.muted_foreground)
-                            .child(comparison),
-                    )
+                    .child(comparison)
+                    .when(conflict.is_some() && self.commit.diff.is_some(), |row| {
+                        row.child(self.commit.conflicts.controls(cx))
+                    })
                     .children(self.staging_review_index().map(|index| {
                         Button::new("review-file")
                             .ghost()
@@ -652,16 +767,39 @@ impl Review {
             }))
             .child(div().flex_1().min_h_0().min_w_0().child(
                 if let Some(diff) = &self.commit.diff {
-                    Diff::new(diff).size_full().into_any_element()
+                    self.commit
+                        .conflicts
+                        .decorate(Diff::new(diff), cx)
+                        .size_full()
+                        .into_any_element()
                 } else {
                     div()
                         .size_full()
                         .flex()
+                        .flex_col()
+                        .gap_2()
                         .items_center()
                         .justify_center()
                         .px_4()
                         .text_sm()
+                        .text_center()
                         .text_color(theme.muted_foreground)
+                        .children(conflict.filter(|_| hint.is_none()).map(|change| {
+                            let path = change.path.clone();
+                            div()
+                                .id("conflicted-path")
+                                .max_w_full()
+                                .overflow_hidden()
+                                .whitespace_nowrap()
+                                .text_ellipsis_middle()
+                                .font_family(theme.mono_font_family.clone())
+                                .text_color(theme.foreground)
+                                .child(path.clone())
+                                .tooltip(move |window, cx| {
+                                    gpui_kit::component::tooltip::Tooltip::new(path.clone())
+                                        .build(window, cx)
+                                })
+                        }))
                         .child(
                             hint.or(self.commit.diff_error.as_deref())
                                 .unwrap_or(empty)
@@ -847,7 +985,9 @@ impl Review {
                 })
                 .child(format!("{prefix}{count}"))
         };
-        let (counts, tooltip) = if let Some(lines) = change.counts {
+        let (counts, tooltip) = if change.kind == ChangeKind::Conflicted {
+            (counts, path_label)
+        } else if let Some(lines) = change.counts {
             (
                 counts
                     .child(count_value('+', lines.added, theme.success))
@@ -879,6 +1019,7 @@ impl Review {
                 .items_center()
                 .gap_1()
                 .rounded(theme.radius)
+                .when(change.kind == ChangeKind::Conflicted, |row| row.pr_1())
                 .when(selected, |row| row.bg(theme.muted_foreground.opacity(0.23)))
                 .child(
                     div().flex_1().min_w_0().child(
@@ -937,7 +1078,7 @@ impl Review {
                             })),
                     ),
                 )
-                .child(
+                .children((change.kind != ChangeKind::Conflicted).then(|| {
                     Button::new(("index-edit", row))
                         .ghost()
                         .small()
@@ -949,15 +1090,29 @@ impl Review {
                         } else {
                             format!("{action} {}", change.path)
                         })
-                        .disabled(
-                            self.commit_write_blocked() || change.kind == ChangeKind::Conflicted,
-                        )
+                        .disabled(self.commit_write_blocked())
                         .on_click(cx.listener(move |view, _, window, cx| {
                             view.edit_staging_rows(side, Some(index), window, cx)
-                        })),
-                ),
+                        }))
+                })),
         )
     }
+}
+
+fn resolution_title(operation: Option<GitOperation>, conflicts: usize) -> Option<String> {
+    let operation = operation.map(|op| match op {
+        GitOperation::Merge => "Merge in progress",
+        GitOperation::Rebase => "Rebase in progress",
+    });
+    let count = match conflicts {
+        0 => return operation.map(str::to_owned),
+        1 => "1 conflicted file".to_owned(),
+        n => format!("{n} conflicted files"),
+    };
+    Some(match operation {
+        Some(title) => format!("{title} · {count}"),
+        None => count,
+    })
 }
 
 fn find_staging_path(
@@ -991,6 +1146,24 @@ mod tests {
 
     use crate::app::open_review_window;
     use crate::repository::{GitHistory, IndexSide, Repository};
+
+    #[test]
+    fn resolution_notice_survives_staging_until_git_finishes() {
+        use super::{GitOperation::*, resolution_title};
+        assert_eq!(
+            resolution_title(Some(Merge), 2).as_deref(),
+            Some("Merge in progress · 2 conflicted files")
+        );
+        assert_eq!(
+            resolution_title(Some(Rebase), 0).as_deref(),
+            Some("Rebase in progress")
+        );
+        assert_eq!(
+            resolution_title(None, 1).as_deref(),
+            Some("1 conflicted file")
+        );
+        assert_eq!(resolution_title(None, 0), None);
+    }
 
     #[test]
     fn staged_selection_and_whole_file_review_share_the_workspace() {

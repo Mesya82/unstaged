@@ -36,6 +36,12 @@ fn history_reads_root_ordinary_and_merge_commits_without_changing_worktree() {
 #[test]
 #[ignore = "requires a Windows host with Git in a WSL distro"]
 fn history_reads_root_ordinary_and_merge_commits_through_wsl() {
+    let fixture = wsl_worktree();
+    verify_history_reads(fixture.path());
+}
+
+#[cfg(windows)]
+fn wsl_worktree() -> tempfile::TempDir {
     let distro = std::env::var("UNSTAGED_TEST_WSL_DISTRO").unwrap();
     let fixture = tempfile::tempdir_in(format!(r"\\wsl.localhost\{distro}\tmp")).unwrap();
     let (directory, _) = location(fixture.path()).unwrap();
@@ -52,7 +58,7 @@ fn history_reads_root_ordinary_and_merge_commits_through_wsl() {
         .output()
         .unwrap();
     assert!(output.status.success(), "{output:?}");
-    verify_history_reads(fixture.path());
+    fixture
 }
 
 fn verify_history_reads(root: &Path) {
@@ -687,6 +693,151 @@ fn verify_push_workflow(fixture: &Path) {
 }
 
 #[test]
+fn conflict_workflow() {
+    for bridged in [false, true] {
+        if bridged && !cfg!(unix) {
+            continue;
+        }
+        let fixture = tempfile::tempdir().unwrap();
+        branch_fixture_git(
+            fixture.path(),
+            &["init", "--initial-branch=main", "--template="],
+        );
+        verify_conflict_workflow(fixture.path(), bridged);
+    }
+}
+
+#[cfg(windows)]
+#[test]
+#[ignore = "requires a Windows host with Git in a WSL distro"]
+fn conflict_workflow_through_wsl() {
+    let fixture = wsl_worktree();
+    verify_conflict_workflow(fixture.path(), false);
+}
+
+fn verify_conflict_workflow(root: &Path, bridged: bool) {
+    let locks = tempfile::tempdir().unwrap();
+    let (mut repo, _) = Repository::open(root.to_owned(), None).unwrap();
+    if bridged {
+        repo.wsl = Some(Arc::new(wsl::Transport::default()));
+    }
+    let git = |args: &[&str]| repo.line(args).unwrap();
+    git(&["config", "user.name", "Unstaged Test"]);
+    git(&["config", "user.email", "fixture@example.invalid"]);
+    git(&["config", "commit.gpgSign", "false"]);
+    let paths = ["first file.txt", "second.txt"];
+    let commit = |text: &str| {
+        for name in paths {
+            fs::write(root.join(name), text).unwrap();
+        }
+        git(&["add", "."]);
+        git(&["commit", "-m", text]);
+    };
+    commit("base");
+    git(&["switch", "-c", "topic"]);
+    commit("topic");
+    git(&["switch", "main"]);
+    commit("main");
+    let catalog = || {
+        repo.branches(repo.git_history.action("List branches", false))
+            .unwrap()
+    };
+    let before = catalog();
+    assert!(!before.switch_blocked);
+    let check = |operation, remaining: &[&str]| {
+        let (current, changes) = repo.refresh().unwrap();
+        let index = current.commit_index().unwrap();
+        assert_eq!(index.operation, operation);
+        assert_eq!(index.conflicts, remaining.len());
+        for rows in [changes.as_slice(), index.changes(IndexSide::Unstaged)] {
+            let paths: Vec<_> = rows
+                .iter()
+                .filter(|row| row.kind == ChangeKind::Conflicted)
+                .map(|row| row.path.as_str())
+                .collect();
+            assert_eq!(paths, remaining);
+        }
+        assert_eq!(
+            catalog().switch_blocked,
+            operation.is_some() || !remaining.is_empty()
+        );
+        index
+    };
+    repo.run(&["merge", "topic"], &[1]).unwrap();
+    let index = check(Some(GitOperation::Merge), &paths);
+    let preview = |index: &CommitIndex| {
+        let side = IndexSide::Unstaged;
+        repo.index_patch(index, side, &index.changes(side)[0])
+    };
+    let sources = preview(&index).unwrap().conflict.unwrap();
+    assert!(sources.working.contains("<<<<<<<"));
+    assert_eq!(
+        (sources.ours.as_str(), sources.theirs.as_str()),
+        ("main", "topic")
+    );
+    fs::write(root.join(paths[0]), "partially resolved").unwrap();
+    let patch = preview(&index).unwrap().text;
+    assert!(
+        patch.contains("a/first file.txt") && patch.contains("-main") && patch.contains("+topic"),
+        "{patch}"
+    );
+    for (i, path) in paths.iter().enumerate() {
+        fs::write(root.join(path), "resolved").unwrap();
+        git(&["add", "--", path]);
+        check(Some(GitOperation::Merge), &paths[i + 1..]);
+    }
+    assert_eq!(preview(&index).unwrap_err(), OUTDATED);
+    let blocked = |index: &CommitIndex| {
+        let error = repo
+            .edit_index_with_lock_directory(
+                index,
+                IndexEdit::Commit("ordinary".into()),
+                locks.path(),
+            )
+            .unwrap_err();
+        assert!(error.contains("merge or rebase"), "{error}");
+    };
+    blocked(&repo.commit_index().unwrap());
+    let switch = BranchOperation::Create {
+        name: "blocked".into(),
+        start: "HEAD".into(),
+        switch: true,
+    };
+    let error = repo
+        .change_branch_with_lock_directory(&before, switch, locks.path())
+        .unwrap_err();
+    assert!(error.contains("before switching"), "{error}");
+    git(&["merge", "--abort"]);
+    check(None, &[]);
+    for backend in ["--merge", "--apply"] {
+        repo.run(&["rebase", backend, "topic"], &[1]).unwrap();
+        let patch = preview(&check(Some(GitOperation::Rebase), &paths))
+            .unwrap()
+            .text;
+        assert!(
+            patch.contains("-topic") && patch.contains("+main"),
+            "{patch}"
+        );
+        git(&["add", "."]);
+        blocked(&check(Some(GitOperation::Rebase), &[]));
+        git(&["rebase", "--abort"]);
+    }
+    repo.run(&["merge", "--squash", "topic"], &[1]).unwrap();
+    check(None, &paths);
+    git(&["add", "."]);
+    check(None, &[]);
+    git(&["commit", "-m", "resolve squash"]);
+    git(&["switch", "-c", "delete"]);
+    git(&["rm", "--", paths[0]]);
+    git(&["commit", "-m", "delete file"]);
+    git(&["switch", "main"]);
+    commit("keep");
+    repo.run(&["merge", "delete"], &[1]).unwrap();
+    let index = check(Some(GitOperation::Merge), &paths[..1]);
+    assert!(preview(&index).unwrap_err().contains("Theirs"));
+}
+
+#[test]
 fn index_workflow_stages_and_commits_only_the_selected_content() {
     let fixture = tempfile::tempdir().unwrap();
     branch_fixture_git(
@@ -700,22 +851,7 @@ fn index_workflow_stages_and_commits_only_the_selected_content() {
 #[test]
 #[ignore = "requires a Windows host with Git in a WSL distro"]
 fn index_workflow_runs_through_wsl() {
-    let distro = std::env::var("UNSTAGED_TEST_WSL_DISTRO").unwrap();
-    let fixture = tempfile::tempdir_in(format!(r"\\wsl.localhost\{distro}\tmp")).unwrap();
-    let (directory, _) = location(fixture.path()).unwrap();
-    let output = Command::new("wsl.exe")
-        .args(["--distribution", &distro, "--cd"])
-        .arg(directory)
-        .args([
-            "--exec",
-            "git",
-            "init",
-            "--initial-branch=main",
-            "--template=",
-        ])
-        .output()
-        .unwrap();
-    assert!(output.status.success(), "{output:?}");
+    let fixture = wsl_worktree();
     let locks = tempfile::tempdir().unwrap();
     verify_index_workflow(fixture.path(), locks.path());
 }
@@ -836,6 +972,7 @@ fn verify_index_workflow(root: &Path, locks: &Path) {
     assert!(
         repo.index_patch(&index, IndexSide::Unstaged, &rename)
             .unwrap()
+            .text
             .contains("rename from old.txt")
     );
     stage(&index, "new.txt");
@@ -873,11 +1010,13 @@ fn verify_index_workflow(root: &Path, locks: &Path) {
     let unstaged = file(&index, IndexSide::Unstaged, partial);
     let patch = repo
         .index_patch(&index, IndexSide::Staged, &staged)
-        .unwrap();
+        .unwrap()
+        .text;
     assert!(patch.contains("-baseline\n+staged line\n") && !patch.contains("unstaged line"));
     let patch = repo
         .index_patch(&index, IndexSide::Unstaged, &unstaged)
-        .unwrap();
+        .unwrap()
+        .text;
     assert!(patch.contains("-staged line\n+unstaged line\n") && !patch.contains("baseline"));
     git(&["add", "--", "new.txt"]);
     assert!(

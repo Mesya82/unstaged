@@ -1,3 +1,4 @@
+use super::commit::{ConflictSources, IndexPatch};
 use super::console::{GitAttempt, GitOutcome, STDERR_LIMIT, stderr_excerpt};
 use super::{Change, ChangeKind, LineCounts, OUTPUT_LIMIT, Repository, Result, SOURCE_LIMIT};
 use std::collections::{HashMap, HashSet};
@@ -6,6 +7,7 @@ use std::io::{self, Read as _, Seek as _, Write as _};
 use std::os::fd::AsRawFd as PipeHandle;
 #[cfg(windows)]
 use std::os::windows::io::AsRawHandle as PipeHandle;
+use std::path::Path;
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::time::{Duration, Instant};
 
@@ -37,7 +39,54 @@ pub(crate) struct CommitChanges {
     pub(crate) stats_failure: Option<u64>,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum GitOperation {
+    Merge,
+    Rebase,
+}
+
 impl Repository {
+    pub(super) fn operation(&self) -> Result<Option<GitOperation>> {
+        // git am also uses rebase-apply, but only rebase writes the rebasing marker.
+        Ok(
+            match self.operation_marker(&["rebase-merge", "rebase-apply/rebasing", "MERGE_HEAD"])? {
+                Some("MERGE_HEAD") => Some(GitOperation::Merge),
+                Some(_) => Some(GitOperation::Rebase),
+                None => None,
+            },
+        )
+    }
+
+    pub(super) fn operation_marker(
+        &self,
+        markers: &[&'static str],
+    ) -> Result<Option<&'static str>> {
+        let git_dir = self.line(&["rev-parse", "--path-format=absolute", "--git-dir"])?;
+        if let Some(wsl) = &self.wsl {
+            let reply = wsl.run(self, "git_state", &[&[git_dir.as_str()], markers].concat())?;
+            if reply.code == 44 {
+                return Ok(None);
+            }
+            let output = reply.checked("check for a Git operation", &[0])?;
+            return markers
+                .iter()
+                .copied()
+                .find(|marker| marker.as_bytes() == output)
+                .map(Some)
+                .ok_or_else(|| "Unexpected Git operation marker from WSL.".into());
+        }
+        for &marker in markers {
+            if Path::new(&git_dir)
+                .join(marker)
+                .try_exists()
+                .map_err(|error| format!("Could not check for a Git operation. {error}"))?
+            {
+                return Ok(Some(marker));
+            }
+        }
+        Ok(None)
+    }
+
     pub fn baseline(&self) -> &str {
         &self.base
     }
@@ -117,6 +166,75 @@ impl Repository {
             args.push(&change.path);
         }
         self.read_patch(&args, &[0])
+    }
+
+    pub(super) fn conflict_patch(&self, path: &str) -> Result<IndexPatch> {
+        let stages = || self.line(&["ls-files", "--unmerged", "-z", "--", path]);
+        let before = stages()?;
+        let mut regular = true;
+        let mut ours = false;
+        let mut theirs = false;
+        for entry in before.split_terminator('\0') {
+            let (metadata, file) = entry
+                .split_once('\t')
+                .ok_or("Unexpected Git index entry.")?;
+            if file != path {
+                continue;
+            }
+            if metadata.starts_with("160000 ") {
+                return Err("Submodule conflicts have no text preview.".into());
+            }
+            regular &= metadata.starts_with("100");
+            ours |= metadata.ends_with(" 2");
+            theirs |= metadata.ends_with(" 3");
+        }
+        match (ours, theirs) {
+            (false, false) if before.is_empty() => return Err(super::OUTDATED.into()),
+            (false, false) => return Err("Neither side has a file at this path.".into()),
+            (false, true) => return Err("File missing on the “Ours” side.".into()),
+            (true, false) => return Err("File missing on the “Theirs” side.".into()),
+            _ => {}
+        }
+        let ours = format!(":2:{path}");
+        let theirs = format!(":3:{path}");
+        let patch = self.read_patch(&[&ours, &theirs, "--"], &[0])?;
+        let file = Path::new(path);
+        let revision = self.file_revision(file)?;
+        // A missing or unreadable working copy still permits the index comparison.
+        let conflict = if regular {
+            self.read_source(file)
+                .ok()
+                .filter(|text| text.contains("<<<<<<<"))
+                .and_then(|working| {
+                    let blob = |object: &str| {
+                        String::from_utf8(
+                            self.run_bounded(&["cat-file", "blob", object], &[0], SOURCE_LIMIT)
+                                .ok()?,
+                        )
+                        .ok()
+                    };
+                    Some(ConflictSources {
+                        working,
+                        ours: blob(&ours)?,
+                        theirs: blob(&theirs)?,
+                    })
+                })
+        } else {
+            None
+        };
+        if stages()? != before || self.file_revision(file)? != revision {
+            return Err(super::OUTDATED.into());
+        }
+        if patch.is_empty() {
+            return Err(
+                "Both sides have identical content. Git still marks this path as unresolved."
+                    .into(),
+            );
+        }
+        Ok(IndexPatch {
+            text: patch,
+            conflict,
+        })
     }
 
     fn read_patch(&self, comparison: &[&str], accepted: &[i32]) -> Result<String> {

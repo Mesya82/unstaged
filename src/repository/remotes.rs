@@ -741,31 +741,7 @@ impl Repository {
     }
 
     fn pull_worktree_block(&self) -> Result<Option<WorktreeBlock>> {
-        let git_dir = self.line(&["rev-parse", "--path-format=absolute", "--git-dir"])?;
-        let in_progress = if let Some(wsl) = &self.wsl {
-            let reply = wsl.run(
-                self,
-                "git_state",
-                &[&[git_dir.as_str()], OPERATION_MARKERS].concat(),
-            )?;
-            let present = reply.code != 44;
-            reply.checked("check for a Git operation", &[0, 44])?;
-            present
-        } else {
-            let mut present = false;
-            for state in OPERATION_MARKERS {
-                if Path::new(&git_dir)
-                    .join(state)
-                    .try_exists()
-                    .map_err(|error| format!("Could not check for a Git operation. {error}"))?
-                {
-                    present = true;
-                    break;
-                }
-            }
-            present
-        };
-        if in_progress {
+        if self.operation_marker(OPERATION_MARKERS)?.is_some() {
             return Ok(Some(WorktreeBlock {
                 reason: "Finish the current Git operation before pulling.".into(),
                 dirty: false,
