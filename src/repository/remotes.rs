@@ -2,7 +2,10 @@ use std::{collections::BTreeSet, fmt::Write as _, path::Path};
 
 use sha2::{Digest as _, Sha256};
 
-use super::{Repository, Result, git::DIFF_OPTIONS};
+use super::{
+    Repository, Result,
+    git::{DIFF_OPTIONS, git_line, valid_oid},
+};
 
 mod checkout;
 #[cfg(test)]
@@ -634,29 +637,6 @@ impl Repository {
         Ok(())
     }
 
-    fn commit_at(&self, reference: &str) -> Result<Option<String>> {
-        self.revision_at(&format!("{reference}^{{commit}}"))
-    }
-
-    fn revision_at(&self, revision: &str) -> Result<Option<String>> {
-        let bytes = self.run(
-            &[
-                "rev-parse",
-                "--verify",
-                "--quiet",
-                "--end-of-options",
-                revision,
-            ],
-            &[0, 1],
-        )?;
-        let oid = std::str::from_utf8(git_line(&bytes))
-            .map_err(|_| "Git returned an invalid commit ID.")?;
-        if !oid.is_empty() && !valid_oid(oid) {
-            return Err("Git returned an invalid commit ID.".into());
-        }
-        Ok((!oid.is_empty()).then(|| oid.to_owned()))
-    }
-
     fn compare_tips(
         &self,
         branch: &str,
@@ -947,15 +927,4 @@ fn fetched_tip<'a>(receipt: &'a [FetchedRef], reference: &str) -> Result<&'a str
         ));
     }
     Ok(&first.new)
-}
-
-fn valid_oid(id: &str) -> bool {
-    matches!(id.len(), 40 | 64) && id.bytes().all(|byte| byte.is_ascii_hexdigit())
-}
-
-fn git_line(bytes: &[u8]) -> &[u8] {
-    bytes
-        .strip_suffix(b"\r\n")
-        .or_else(|| bytes.strip_suffix(b"\n"))
-        .unwrap_or(bytes)
 }

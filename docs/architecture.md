@@ -14,6 +14,8 @@ The parent file names the capability and exposes its caller-facing operations. C
 | [`app/commit.rs`](../src/app/commit.rs), [`repository/commit.rs`](../src/repository/commit.rs) | Staging list and commit footer, staged and unstaged comparisons, guarded index writes, commit message and result |
 | [`app/remote_sync.rs`](../src/app/remote_sync.rs), [`app/remote_sync/`](../src/app/remote_sync), [`repository/remotes.rs`](../src/repository/remotes.rs) | Fetch and Pull actions and views, upstream status, guarded fast-forward, and the scoped commit comparison |
 | [`app/push.rs`](../src/app/push.rs), [`repository/push.rs`](../src/repository/push.rs) | Push preview, local commit and diff reads, destination validation, and guarded non-force push |
+| [`app/history.rs`](../src/app/history.rs), [`repository/history.rs`](../src/repository/history.rs) | History tab, local branch and tag selection, pinned commit pages, messages and parent selection |
+| [`app/comparison.rs`](../src/app/comparison.rs) | Changed files and highlighted commit diffs shared by History and Push |
 | [`app/recent_folders.rs`](../src/app/recent_folders.rs), [`app/recent_folders/store.rs`](../src/app/recent_folders/store.rs) | Start screen and persisted worktree shortcuts |
 | [`app/diff.rs`](../src/app/diff.rs) | Selection, diff preparation, split/unified mode, prefetch and cache, GPUI diff snapshots |
 | [`app/git_console.rs`](../src/app/git_console.rs) | Console visibility, command grouping and selection, clipboard, and failure links |
@@ -76,6 +78,8 @@ Git writes run on the repository host under a per-user lock keyed by the common 
 
 Fetch writes remote-tracking refs under the same lock. It retrieves objects before installing the tracking refs in one transaction that checks the previous values and updates each named ref directly. A WSL fetch uses its own bridge connection so file reads can continue during the network operation. The displayed fetch time follows the upstream ref and tip covered by the fetch result. Pull verifies the previewed branch and upstream, fetches the configured source, and compares pinned commit IDs. It reserves the index and branch, then prepares the changed files in a private worktree with an alternate index and symbolic HEAD. Before installing, Pull rechecks the live worktree, verifies displaced files against their snapshots, and publishes prepared files with exclusive creation. The ref transaction advances the branch after installation and a final upstream check. Rollback restores displaced files where possible and retains blocked restorations in the checkout journal. The app rescans after an attempted update or a dirty-worktree refusal. The divergence dialog pages each side against the same commit IDs. The window owns the status, operation, and history tasks. [Fetch and Pull UI plan](fetch-pull-ui-plan.md)
 
+History pins the selected ref to a commit ID and keeps one page of 100 commits. Selecting a commit loads its message and compares it with its first parent, or the empty tree for a root. Changing parents replaces the file list and diff. Returning to Changes drops the History tasks and preserves the working review. Refresh history resolves the selected ref again.
+
 Push preview reads the configured destination and cached tracking refs on the repository host. It pages commits and loads files and patches on selection. A confirmed push rechecks the source tip, the effective push URL, and the known destination under the write lock. Git receives a single branch refspec, with hooks and credential helpers inherited from the worktree host. Git Console keeps bounded, redacted output from the push.
 
 ## Language packs, syntax, and navigation
@@ -117,7 +121,7 @@ Adding a language usually means adding a manifest, grammar, queries, and a fixtu
 | Refresh indicator or stale selection | `app/worktree.rs` and `app/diff.rs`. Check which worktree generation and file entity can publish. |
 | Wrong definition pane or Back behavior | `app/navigation.rs`. For path and character mismatches, inspect `languages/lsp/locations.rs`. |
 | Wrong comment location after refresh | `app/comments/anchors.rs` for inputs and `review_notes.rs` for matching. |
-| History | Add commit and patch reads under `repository/`, then reuse the existing diff adapter in an app view. |
+| History | Start with `repository/history.rs` and `app/history.rs`. History and Push share `CommitChanges` and the comparison pane. |
 
 ## Verification
 

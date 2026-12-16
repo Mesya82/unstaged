@@ -4,9 +4,8 @@ use gpui_kit::{
     base::{Disableable as _, Selectable as _, StyledExt as _},
     component::{
         ActiveTheme as _, Icon, IconName, Sizable as _, WindowExt,
-        button::{Button, ButtonGroup, ButtonVariants as _},
+        button::{Button, ButtonVariants as _},
         checkbox::Checkbox,
-        diff::{Diff, DiffMode},
         input::Input,
         select::Select,
         tooltip::Tooltip,
@@ -15,9 +14,10 @@ use gpui_kit::{
     *,
 };
 
-use crate::repository::ChangeKind;
-
-use super::super::{Review, changes_view::file_parts};
+use super::super::{
+    Review,
+    comparison::{empty, pane_header},
+};
 
 impl Review {
     pub(super) fn push_content(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Div {
@@ -64,7 +64,7 @@ impl Review {
         let workspace = if console_in_workspace {
             frame.child(self.git_console_panel(window, cx, None))
         } else if let Some(message) = empty_workspace {
-            frame.flex().child(push_empty(message, cx))
+            frame.flex().child(empty(message, cx))
         } else {
             frame
                 .flex()
@@ -77,9 +77,9 @@ impl Review {
                         .when(compact, |sidebar| sidebar.h(relative(0.48)).max_h(px(220.)))
                         .when(!compact, |sidebar| sidebar.w(relative(0.37)).flex_col())
                         .child(self.push_commits(compact, cx))
-                        .child(self.push_files(cx)),
+                        .child(self.comparison_files(cx)),
                 )
-                .child(self.push_diff(compact, cx))
+                .child(self.comparison_diff(compact, cx))
         };
 
         let theme = cx.theme();
@@ -260,9 +260,9 @@ impl Review {
             .border_color(theme.border)
             .when(compact, |pane| pane.border_r_1())
             .when(!compact, |pane| pane.border_b_1())
-            .child(push_pane_header(scope, cx))
+            .child(pane_header(scope, cx))
             .child(if rows == 0 {
-                push_empty("No commits to show.", cx).into_any_element()
+                empty("No commits to show.", cx).into_any_element()
             } else {
                 uniform_list(
                     "push-commits",
@@ -339,237 +339,6 @@ impl Review {
                 .on_click(cx.listener(|review, _, _, cx| review.load_more_commits(cx)))
         };
         div().h(px(38.)).px_1().py_px().child(button)
-    }
-
-    fn push_files(&self, cx: &Context<Self>) -> Div {
-        let push = &self.push;
-        let files = push
-            .changes
-            .as_ref()
-            .map(|changes| changes.files.as_slice())
-            .unwrap_or_default();
-        let label = if push.changes.is_some() {
-            format!("Changed files · {}", files.len())
-        } else {
-            "Changed files".to_owned()
-        };
-        div()
-            .flex()
-            .flex_col()
-            .flex_1()
-            .min_h_0()
-            .min_w_0()
-            .child(push_pane_header(label, cx))
-            .child(if files.is_empty() {
-                let message = if push.loading_files.is_some() {
-                    "Loading files…"
-                } else if push.changes.is_some() {
-                    "No file changes in this comparison."
-                } else {
-                    "Select a commit to see its files."
-                };
-                push_empty(message, cx).into_any_element()
-            } else {
-                uniform_list(
-                    "push-files",
-                    files.len(),
-                    cx.processor(|review, range: Range<usize>, _, cx| {
-                        range
-                            .map(|row| review.push_file_row(row, cx))
-                            .collect::<Vec<_>>()
-                    }),
-                )
-                .flex_1()
-                .min_h_0()
-                .into_any_element()
-            })
-    }
-
-    fn push_file_row(&self, row: usize, cx: &Context<Self>) -> Div {
-        let Some(file) = self
-            .push
-            .changes
-            .as_ref()
-            .and_then(|changes| changes.files.get(row))
-        else {
-            return div().h(px(30.));
-        };
-        let theme = cx.theme();
-        let (directory, name) = file_parts(&file.path);
-        let (status, color, description) = match &file.kind {
-            ChangeKind::Added => ("A", theme.success, "Added"),
-            ChangeKind::Removed => ("D", theme.danger, "Deleted"),
-            ChangeKind::Modified => ("M", theme.muted_foreground, "Modified"),
-            ChangeKind::Moved { .. } => ("R", theme.info, "Renamed"),
-            ChangeKind::Conflicted => ("U", theme.warning, "Conflict"),
-        };
-        let mut label = if let ChangeKind::Moved { from } = &file.kind {
-            format!("{description} · {from} → {}", file.path)
-        } else {
-            format!("{description} · {}", file.path)
-        };
-        if let Some(lines) = file.counts {
-            label.push_str(&format!(
-                " · {} added, {} removed",
-                lines.added, lines.removed
-            ));
-        }
-        div().h(px(30.)).px_1().py_px().child(
-            Button::new(("push-file", row))
-                .ghost()
-                .small()
-                .px_1p5()
-                .w_full()
-                .h_full()
-                .selected(self.push.file == row)
-                .accessibility_label(label.clone())
-                .tooltip(label)
-                .child(
-                    div()
-                        .w_full()
-                        .min_w_0()
-                        .flex()
-                        .items_center()
-                        .gap_1p5()
-                        .child(
-                            div()
-                                .w(px(13.))
-                                .flex_shrink_0()
-                                .text_xs()
-                                .font_semibold()
-                                .text_color(color.blend(theme.foreground.opacity(0.45)))
-                                .child(status),
-                        )
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .flex()
-                                .items_center()
-                                .gap_1()
-                                .child(div().min_w_0().truncate().child(name.to_owned()))
-                                .children((!directory.is_empty()).then(|| {
-                                    div()
-                                        .flex_1()
-                                        .min_w_0()
-                                        .truncate()
-                                        .text_xs()
-                                        .text_color(theme.muted_foreground)
-                                        .child(directory.to_owned())
-                                })),
-                        )
-                        .children(file.counts.map(|count| {
-                            let count_color = |total, color: Hsla| {
-                                if total == 0 {
-                                    theme.muted_foreground
-                                } else {
-                                    color.blend(theme.foreground.opacity(0.45))
-                                }
-                            };
-                            div()
-                                .flex_shrink_0()
-                                .flex()
-                                .gap_1()
-                                .text_xs()
-                                .font_family(theme.mono_font_family.clone())
-                                .child(
-                                    div()
-                                        .text_color(count_color(count.added, theme.success))
-                                        .child(format!("+{}", count.added)),
-                                )
-                                .child(
-                                    div()
-                                        .text_color(count_color(count.removed, theme.danger))
-                                        .child(format!("−{}", count.removed)),
-                                )
-                        })),
-                )
-                .on_click(cx.listener(move |review, _, _, cx| review.select_push_file(row, cx))),
-        )
-    }
-
-    fn push_diff(&self, compact: bool, cx: &Context<Self>) -> Div {
-        let push = &self.push;
-        let theme = cx.theme();
-        let mode = push.mode.unwrap_or(self.diff.mode);
-        let path = push
-            .changes
-            .as_ref()
-            .and_then(|changes| changes.files.get(push.file))
-            .map(|file| file.path.as_str())
-            .unwrap_or("Diff");
-        div()
-            .flex()
-            .flex_col()
-            .flex_1()
-            .min_w_0()
-            .min_h_0()
-            .border_color(theme.border)
-            .when(compact, |pane| pane.border_t_1())
-            .when(!compact, |pane| pane.border_l_1())
-            .child(
-                push_pane_header(path, cx).children(push.diff.is_some().then(|| {
-                    ButtonGroup::new("push-diff-mode")
-                        .compact()
-                        .outline()
-                        .small()
-                        .flex_shrink_0()
-                        .child(
-                            Button::new("push-diff-inline")
-                                .label("Inline")
-                                .selected(mode == DiffMode::Unified),
-                        )
-                        .child(
-                            Button::new("push-diff-split")
-                                .label("Split")
-                                .selected(mode == DiffMode::Split),
-                        )
-                        .on_click(cx.listener(|review, selected: &Vec<usize>, _, cx| {
-                            let mode = if selected.first() == Some(&1) {
-                                DiffMode::Split
-                            } else {
-                                DiffMode::Unified
-                            };
-                            review.push.mode = Some(mode);
-                            if let Some(diff) = &review.push.diff {
-                                diff.update(cx, |diff, cx| diff.set_mode(mode, cx));
-                            }
-                            cx.notify();
-                        }))
-                })),
-            )
-            .child(
-                div()
-                    .flex()
-                    .flex_1()
-                    .min_h_0()
-                    .min_w_0()
-                    .overflow_hidden()
-                    .child(if let Some(diff) = &push.diff {
-                        Diff::new(diff)
-                            .header_visible(false)
-                            .size_full()
-                            .into_any_element()
-                    } else {
-                        push_empty(
-                            push.preview_error.as_deref().unwrap_or(
-                                if push.loading_diff.is_some() {
-                                    "Loading diff…"
-                                } else if push
-                                    .changes
-                                    .as_ref()
-                                    .is_some_and(|changes| changes.files.is_empty())
-                                {
-                                    "This comparison has no file changes."
-                                } else {
-                                    "Select a changed file to review its diff."
-                                },
-                            ),
-                            cx,
-                        )
-                        .into_any_element()
-                    }),
-            )
     }
 
     fn push_footer(&self, cx: &Context<Self>) -> Div {
@@ -704,48 +473,9 @@ impl Review {
                 if !review.push.is_writing() {
                     if let Some(dialog) = review.push.dialog {
                         window.close_dialog_by_id(dialog, cx);
-                        review.push = Default::default();
-                        cx.notify();
+                        review.reset_push(cx);
                     }
                 }
             }))
     }
-}
-
-fn push_pane_header(label: impl Into<SharedString>, cx: &Context<Review>) -> Div {
-    let theme = cx.theme();
-    div()
-        .h(px(31.))
-        .flex_shrink_0()
-        .flex()
-        .items_center()
-        .gap_1()
-        .px_2()
-        .border_b_1()
-        .border_color(theme.border)
-        .bg(theme.muted.opacity(0.45))
-        .child(
-            div()
-                .flex_1()
-                .min_w_0()
-                .truncate()
-                .text_xs()
-                .font_semibold()
-                .child(label.into()),
-        )
-}
-
-fn push_empty(message: &str, cx: &Context<Review>) -> Div {
-    div()
-        .flex_1()
-        .min_h_0()
-        .min_w_0()
-        .flex()
-        .items_center()
-        .justify_center()
-        .px_2()
-        .text_center()
-        .text_xs()
-        .text_color(cx.theme().muted_foreground)
-        .child(message.to_owned())
 }

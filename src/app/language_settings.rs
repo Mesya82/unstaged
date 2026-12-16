@@ -78,6 +78,7 @@ impl Review {
         self.languages.rehighlighting = None;
         self.revoke_navigation();
         self.reload_commit_diff(cx);
+        self.reload_comparison(cx);
         self.diff.clear_hunk_position();
         self.diff.cache.clear();
         self.navigation.jump = None;

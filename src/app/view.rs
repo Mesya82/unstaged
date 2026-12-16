@@ -28,6 +28,9 @@ fn line_decoration(position: &DiffLinePosition, color: Hsla) -> DiffDecoration {
 
 impl Render for Review {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if let Some(history) = &mut self.history {
+            history.resize(window.viewport_size());
+        }
         let theme = cx.theme();
         let window_width = window.viewport_size().width;
         let compact_header = window_width < px(760.);
@@ -56,17 +59,22 @@ impl Render for Review {
             .children(self.worktree.repo.is_some().then(|| {
                 Button::new("refresh-changes")
                     .when(compact_header, |button| button.small())
-                    .label(if self.worktree.stale && !icon_header {
+                    .label(if self.history.is_some() {
+                        "Refresh history"
+                    } else if self.worktree.stale && !icon_header {
                         "Changes available · Refresh"
                     } else {
                         "Refresh"
                     })
-                    .when(self.worktree.stale && icon_header, |button| {
-                        button
-                            .icon(gpui_kit::assets::IconName::CircleDot)
-                            .tooltip("Changes available · Refresh")
-                            .accessibility_label("Changes available · Refresh")
-                    })
+                    .when(
+                        self.history.is_none() && self.worktree.stale && icon_header,
+                        |button| {
+                            button
+                                .icon(gpui_kit::assets::IconName::CircleDot)
+                                .tooltip("Changes available · Refresh")
+                                .accessibility_label("Changes available · Refresh")
+                        },
+                    )
                     .disabled(
                         self.worktree.is_scanning()
                             || self.notes.saving()
@@ -74,7 +82,13 @@ impl Render for Review {
                             || self.push.is_writing()
                             || self.remote_sync.is_running(),
                     )
-                    .on_click(cx.listener(|view, _, _, cx| view.refresh_worktree(cx)))
+                    .on_click(cx.listener(|view, _, window, cx| {
+                        if view.history.is_some() {
+                            view.open_history(window, cx)
+                        } else {
+                            view.refresh_worktree(cx)
+                        }
+                    }))
             }))
             .children(self.worktree.repo.iter().map(|repo| {
                 let label = repo.label();
@@ -105,10 +119,12 @@ impl Render for Review {
                 self.language_button(cx)
                     .when(compact_header, |button| button.small()),
             )
-            .children(self.worktree.repo.is_some().then(|| {
-                self.review_button(cx)
-                    .when(compact_header, |button| button.small())
-            }));
+            .children(
+                (self.history.is_none() && self.worktree.repo.is_some()).then(|| {
+                    self.review_button(cx)
+                        .when(compact_header, |button| button.small())
+                }),
+            );
 
         let worktree = self.worktree_view(window, narrow_review, compact_toolbar, cx);
         div()
@@ -126,7 +142,7 @@ impl Render for Review {
                     .min_h_0()
                     .child(worktree)
                     .children(
-                        self.show_review_panel()
+                        (self.history.is_none() && self.show_review_panel())
                             .then(|| self.review_panel(narrow_review, cx)),
                     ),
             )
@@ -148,7 +164,9 @@ impl Review {
         cx: &Context<Self>,
     ) -> AnyElement {
         let theme = cx.theme();
-        let diff = if self.worktree.repo.is_none() {
+        let diff = if let Some(history) = &self.history {
+            self.history_detail(history, cx).into_any_element()
+        } else if self.worktree.repo.is_none() {
             self.recent_folders_view(cx).into_any_element()
         } else if !self.commit.reviewing {
             self.staging_diff(cx).into_any_element()
@@ -393,9 +411,21 @@ impl Review {
         };
 
         let diff = div().size_full().min_w_0().min_h_0().child(diff);
-        if let Some(sidebar) = self.changes_sidebar(window, cx) {
+        if let Some(sidebar) = self
+            .history
+            .as_ref()
+            .map(|history| self.history_sidebar(history, cx))
+            .or_else(|| self.changes_sidebar(window, cx))
+        {
+            let sidebar = div()
+                .size_full()
+                .flex()
+                .flex_col()
+                .child(self.workspace_tabs(cx))
+                .child(div().min_h_0().flex_1().child(sidebar));
             let window_width = window.viewport_size().width;
-            let available = if self.show_review_panel() && !narrow_review {
+            let available = if self.history.is_none() && self.show_review_panel() && !narrow_review
+            {
                 window_width - px(332.)
             } else {
                 window_width

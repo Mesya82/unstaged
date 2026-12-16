@@ -23,6 +23,464 @@ fn branch_fixture_git(root: &Path, args: &[&str]) -> String {
 }
 
 #[test]
+fn history_reads_root_ordinary_and_merge_commits_without_changing_worktree() {
+    let fixture = tempfile::tempdir().unwrap();
+    branch_fixture_git(
+        fixture.path(),
+        &["init", "--initial-branch=main", "--template="],
+    );
+    verify_history_reads(fixture.path());
+}
+
+#[cfg(windows)]
+#[test]
+#[ignore = "requires a Windows host with Git in a WSL distro"]
+fn history_reads_root_ordinary_and_merge_commits_through_wsl() {
+    let distro = std::env::var("UNSTAGED_TEST_WSL_DISTRO").unwrap();
+    let fixture = tempfile::tempdir_in(format!(r"\\wsl.localhost\{distro}\tmp")).unwrap();
+    let (directory, _) = location(fixture.path()).unwrap();
+    let output = Command::new("wsl.exe")
+        .args(["--distribution", &distro, "--cd"])
+        .arg(directory)
+        .args([
+            "--exec",
+            "git",
+            "init",
+            "--initial-branch=main",
+            "--template=",
+        ])
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    verify_history_reads(fixture.path());
+}
+
+fn verify_history_reads(root: &Path) {
+    let (repo, _) = Repository::open(root.to_owned(), None).unwrap();
+    let git = |args: &[&str]| repo.line(args).unwrap();
+    git(&["config", "user.name", "André Fixture"]);
+    git(&["config", "user.email", "history@example.test"]);
+    git(&["config", "commit.gpgSign", "false"]);
+    git(&["config", "tag.gpgSign", "false"]);
+
+    assert!(repo.history_tip(None).unwrap().is_none());
+    assert!(repo.history_refs().unwrap().is_empty());
+    let tracked = root.join("story.txt");
+    fs::write(&tracked, "First draft\n").unwrap();
+    git(&["add", "--", "story.txt"]);
+    git(&["commit", "-m", "Start the story"]);
+    let original = git(&["rev-parse", "HEAD"]);
+    git(&["branch", "topic"]);
+
+    fs::write(&tracked, "First draft\nMain line\n").unwrap();
+    git(&["add", "--", "story.txt"]);
+    git(&[
+        "commit",
+        "--date=2026-01-02T03:04:05+02:00",
+        "-m",
+        "Élargir le récit",
+        "-m",
+        "One paragraph.\n\nAnother paragraph.",
+    ]);
+    let ordinary = git(&["rev-parse", "HEAD"]);
+    git(&["switch", "topic"]);
+    fs::write(root.join("topic.txt"), "Topic line\n").unwrap();
+    git(&["add", "--", "topic.txt"]);
+    git(&["commit", "-m", "Add topic"]);
+    let topic = git(&["rev-parse", "HEAD"]);
+    git(&["switch", "main"]);
+    git(&["merge", "--no-ff", "--no-edit", "topic"]);
+    let merge = git(&["rev-parse", "HEAD"]);
+    git(&["branch", "marked"]);
+    git(&["tag", "-a", "marked", "-m", "Annotated marker"]);
+    git(&["tag", "-a", "stable", "-m", "Stable", "refs/tags/marked"]);
+    #[cfg(unix)]
+    {
+        use std::{ffi::OsStr, os::unix::ffi::OsStrExt};
+        assert!(
+            Command::new("git")
+                .current_dir(root)
+                .arg("tag")
+                .arg(OsStr::from_bytes(b"caf\xe9"))
+                .status()
+                .unwrap()
+                .success()
+        );
+    }
+
+    fs::write(&tracked, "Staged line\n").unwrap();
+    git(&["add", "--", "story.txt"]);
+    fs::write(&tracked, "Unstaged line\n").unwrap();
+    let untracked = root.join("untracked.txt");
+    fs::write(&untracked, "Untracked line\n").unwrap();
+    let index = root.join(".git/index");
+    let saved_index = fs::read(&index).unwrap();
+    git(&["config", "i18n.logOutputEncoding", "ISO-8859-1"]);
+    let refs = repo.history_refs().unwrap();
+    assert!(
+        !refs
+            .iter()
+            .any(|entry| entry.reference.contains('\u{fffd}'))
+    );
+    assert!(
+        refs.iter()
+            .any(|entry| entry.reference == "refs/tags/stable")
+    );
+    assert!(
+        refs.iter()
+            .any(|entry| entry.reference == "refs/heads/marked" && entry.label == "Branch · marked")
+    );
+    assert!(
+        refs.iter()
+            .any(|entry| entry.reference == "refs/tags/marked" && entry.label == "Tag · marked")
+    );
+    assert_eq!(
+        repo.history_tip(Some("refs/tags/stable"))
+            .unwrap()
+            .as_deref(),
+        Some(merge.as_str())
+    );
+    assert!(repo.history_tip(Some("refs/remotes/origin/main")).is_err());
+    assert!(repo.history_tip(Some("refs/heads/deleted")).is_err());
+
+    let tip = repo.history_tip(None).unwrap().unwrap();
+    let page = repo.history_commits(&tip, 0).unwrap();
+    assert_eq!(page.commits.len(), 4);
+    assert!(!page.has_more);
+    let merge_commit = &page.commits[0];
+    assert!(
+        !merge_commit
+            .labels
+            .iter()
+            .any(|label| label.contains('\u{fffd}'))
+    );
+    assert_eq!(merge_commit.id, merge);
+    assert_eq!(merge_commit.parents, [ordinary.clone(), topic.clone()]);
+    assert!(
+        merge_commit
+            .labels
+            .iter()
+            .any(|label| label == "Branch · main")
+    );
+    assert!(
+        merge_commit
+            .labels
+            .iter()
+            .any(|label| label == "Tag · marked")
+    );
+
+    let first_parent = repo.history_changes(merge_commit, 0).unwrap();
+    assert_eq!(first_parent.files.len(), 1);
+    assert_eq!(first_parent.files[0].path, "topic.txt");
+    assert!(
+        repo.comparison_patch(&first_parent, &first_parent.files[0])
+            .unwrap()
+            .contains("+Topic line")
+    );
+    let second_parent = repo.history_changes(merge_commit, 1).unwrap();
+    assert_eq!(second_parent.files.len(), 1);
+    assert_eq!(second_parent.files[0].path, "story.txt");
+    assert!(
+        repo.comparison_patch(&second_parent, &second_parent.files[0])
+            .unwrap()
+            .contains("+Main line")
+    );
+    assert!(repo.history_changes(merge_commit, 2).is_err());
+
+    let ordinary = page
+        .commits
+        .iter()
+        .find(|commit| commit.id == ordinary)
+        .unwrap();
+    assert_eq!(ordinary.subject, "Élargir le récit");
+    assert_eq!(ordinary.author, "André Fixture");
+    assert_eq!(ordinary.date, "2026-01-02T03:04:05+02:00");
+    assert_eq!(
+        repo.history_message(ordinary).unwrap(),
+        "Élargir le récit\n\nOne paragraph.\n\nAnother paragraph.\n"
+    );
+    assert_eq!(ordinary.parents, [original.clone()]);
+    let ordinary_changes = repo.history_changes(ordinary, 0).unwrap();
+    assert_eq!(ordinary_changes.files[0].kind, ChangeKind::Modified);
+
+    let selected_tip = repo.history_tip(Some("refs/heads/topic")).unwrap().unwrap();
+    assert_eq!(selected_tip, topic);
+    let selected = repo.history_commits(&selected_tip, 0).unwrap();
+    assert_eq!(selected.commits.len(), 2);
+    let root_commit = &selected.commits[1];
+    assert_eq!(root_commit.id, original);
+    assert!(root_commit.parents.is_empty());
+    let from_empty = repo.history_changes(root_commit, 0).unwrap();
+    assert_eq!(from_empty.files.len(), 1);
+    assert_eq!(from_empty.files[0].kind, ChangeKind::Added);
+    assert!(
+        repo.comparison_patch(&from_empty, &from_empty.files[0])
+            .unwrap()
+            .contains("+First draft")
+    );
+    assert_eq!(git(&["symbolic-ref", "HEAD"]), "refs/heads/main");
+    assert_eq!(git(&["rev-parse", "HEAD"]), merge);
+    assert_eq!(fs::read(index).unwrap(), saved_index);
+    assert_eq!(fs::read_to_string(tracked).unwrap(), "Unstaged line\n");
+    assert_eq!(fs::read_to_string(untracked).unwrap(), "Untracked line\n");
+}
+
+fn history_fixture(root: &Path) -> impl Fn(&[&str]) -> String + '_ {
+    let git = move |args: &[&str]| branch_fixture_git(root, args);
+    git(&["init", "--template=", "--initial-branch=main"]);
+    git(&["config", "user.name", "History Fixture"]);
+    git(&["config", "user.email", "history@example.test"]);
+    git(&["config", "commit.gpgSign", "false"]);
+    git
+}
+
+#[test]
+fn history_rename_patch_preserves_the_listed_pair_across_directory_changes() {
+    let fixture = tempfile::tempdir().unwrap();
+    let root = fixture.path();
+    let git = history_fixture(root);
+    let story = root.join("story");
+    git(&["config", "diff.noprefix", "true"]);
+    let config = root.join("config");
+    let common = "region=eu-central\napp=projects\ndepartment=finance\nverbose=false\nmodel=default\ncache=redis\ncache_max_age=60\ntimeout=60\n";
+    fs::create_dir(&config).unwrap();
+    for name in ["production", "staging"] {
+        fs::write(config.join(name), format!("{common}backend={name}\n")).unwrap();
+    }
+    fs::write(&story, "First draft\n").unwrap();
+    fs::write(root.join("old.txt"), "one\ntwo\nthree\nfour\nfive\n").unwrap();
+    git(&["add", "story", "config", "old.txt"]);
+    git(&["commit", "-m", "Draft"]);
+    git(&["mv", "config/production", "backup"]);
+    git(&["rm", "story", "config/staging", "old.txt"]);
+    fs::write(
+        &config,
+        format!("{common}backend=production\nlogging=true\n"),
+    )
+    .unwrap();
+    fs::create_dir(&story).unwrap();
+    fs::write(story.join("chapter"), "First draft\n").unwrap();
+    fs::write(story.join("legacy"), b"caf\xe9\n").unwrap();
+    fs::write(root.join("new.txt"), "five\nfour\nthree\ntwo\none\n").unwrap();
+    git(&["add", "story", "config", "new.txt"]);
+    git(&["update-index", "--chmod=+x", "new.txt"]);
+    git(&["commit", "-m", "Move draft into chapter"]);
+    let (repo, _) = Repository::open(root.to_owned(), None).unwrap();
+    let changes = repo.commit_changes(Some("HEAD^"), "HEAD").unwrap();
+    let moved = changes
+        .files
+        .iter()
+        .find(|f| f.path == "story/chapter")
+        .unwrap();
+    assert!(matches!(moved.kind, ChangeKind::Moved { .. }));
+    assert!(changes.exact_moves[&moved.path].contains("from story "));
+    let edited = changes.files.iter().find(|f| f.path == "config").unwrap();
+    assert_eq!(edited.baseline_path(), "config/staging");
+    let patch = repo.comparison_patch(&changes, edited).unwrap();
+    assert!(patch.contains("--- a/config/staging"));
+    assert!(patch.contains("-backend=staging"));
+    assert!(patch.contains("+backend=production"));
+    let reordered = changes.files.iter().find(|f| f.path == "new.txt").unwrap();
+    assert_eq!(reordered.baseline_path(), "old.txt");
+    assert!(!changes.exact_moves.contains_key("new.txt"));
+    assert_eq!(changes.file_modes["new.txt"], "Mode 100644 → 100755");
+    assert!(
+        repo.comparison_patch(&changes, reordered)
+            .unwrap()
+            .contains("-one")
+    );
+
+    fs::copy(root.join("backup"), &config).unwrap();
+    git(&["commit", "-am", "Identical configs"]);
+    git(&["rm", "backup", "config"]);
+    fs::create_dir(&config).unwrap();
+    for name in ["production", "staging"] {
+        fs::write(config.join(name), format!("{common}backend=production\n")).unwrap();
+    }
+    git(&["add", "config"]);
+    git(&["commit", "-m", "Group configs"]);
+    let grouped = repo.commit_changes(Some("HEAD^"), "HEAD").unwrap();
+    assert_eq!(grouped.exact_moves.len(), 2);
+    for file in grouped
+        .files
+        .iter()
+        .filter(|file| file.path.starts_with("config/"))
+    {
+        assert!(
+            grouped.exact_moves[&file.path].contains(&format!("from {} ", file.baseline_path()))
+        );
+    }
+}
+
+#[test]
+fn history_missing_blob_does_not_hide_readable_files() {
+    let fixture = tempfile::tempdir().unwrap();
+    let root = fixture.path();
+    let git = history_fixture(root);
+    fs::write(root.join("edited"), "Current\n").unwrap();
+    fs::write(root.join("readme"), "Available\n").unwrap();
+    git(&["add", "."]);
+    git(&["commit", "-m", "Current files"]);
+    let (repo, _) = Repository::open(root.to_owned(), None).unwrap();
+    let missing = "a".repeat(git(&["rev-parse", "HEAD"]).len());
+    let tree = repo
+        .git_input_output(
+            &["mktree", "--missing"],
+            &format!("100644 blob {missing}\tedited\n"),
+        )
+        .unwrap();
+    let tree = std::str::from_utf8(&tree).unwrap().trim();
+    let action = GitHistory::default().action("Read commit files", false);
+    let repo = repo.with_git_action(action.clone());
+    let changes = repo.commit_changes(Some(tree), "HEAD").unwrap();
+    assert!(changes.stats_failure.is_some());
+    assert_eq!(changes.stats_failure, action.failure_id());
+    assert_eq!(changes.files.len(), 2);
+    assert!(changes.files.iter().all(|file| file.counts.is_none()));
+    assert!(repo.comparison_patch(&changes, &changes.files[0]).is_err());
+    assert!(
+        repo.comparison_patch(&changes, &changes.files[1])
+            .unwrap()
+            .contains("+Available")
+    );
+}
+
+#[test]
+fn history_limits_both_sides_including_context_before_parsing() {
+    use super::git::check_comparison_size;
+    let header = "diff --git a/file b/file\n--- a/file\n+++ b/file\n@@ -1,50000 +1,50000 @@\n";
+    let patch = format!("{header}{}{}", "-a\n".repeat(50_000), "+b\n".repeat(50_000));
+    assert!(check_comparison_size(&patch).is_ok());
+    assert!(check_comparison_size(&format!("{patch}\n")).is_err());
+    for prefix in [" ", "+", "-"] {
+        assert!(check_comparison_size(&format!("{patch}{prefix}extra\n")).is_err());
+    }
+    let limit = "x".repeat(SOURCE_LIMIT);
+    assert!(check_comparison_size(&format!("{header}+{limit}\n")).is_err());
+    assert!(check_comparison_size(&format!("{header}+{}\n", &limit[1..])).is_ok());
+    let marker = "\\ No newline at end of file\n";
+    assert!(check_comparison_size(&format!("{header}+{limit}\n{marker}")).is_ok());
+    assert!(check_comparison_size(&format!("{header}-{limit}x\n{marker}")).is_err());
+}
+
+#[test]
+fn history_shows_symlinks_and_gitlinks_even_when_git_config_hides_them() {
+    let fixture = tempfile::tempdir().unwrap();
+    let root = fixture.path();
+    let git = history_fixture(root);
+    git(&["config", "diff.ignoreSubmodules", "all"]);
+    git(&["config", "diff.submodule", "log"]);
+    let (repo, _) = Repository::open(root.to_owned(), None).unwrap();
+    for id in ["a", "b"] {
+        fs::write(root.join("target"), id).unwrap();
+        let link = git(&["hash-object", "-w", "target"]);
+        let entry = format!("160000,{},lib", id.repeat(link.len()));
+        git(&["update-index", "--add", "--cacheinfo", &entry]);
+        git(&[
+            "update-index",
+            "--add",
+            "--cacheinfo",
+            &format!("120000,{link},current"),
+        ]);
+        git(&["commit", "-m", "Track library"]);
+    }
+    let changes = repo.commit_changes(Some("HEAD^"), "HEAD").unwrap();
+    assert_eq!(changes.file_modes["current"], "Symlink · 120000");
+    assert_eq!(changes.file_modes["lib"], "Submodule · 160000");
+    let added = repo.commit_changes(None, "HEAD^").unwrap();
+    assert_eq!(added.file_modes["current"], "Symlink · 120000");
+    let gitlink = changes.files.iter().find(|f| f.path == "lib").unwrap();
+    let patch = repo.comparison_patch(&changes, gitlink).unwrap();
+    assert!(patch.contains("-Subproject commit aaaa"));
+    assert!(patch.contains("+Subproject commit bbbb"));
+}
+
+#[cfg(unix)]
+#[test]
+fn history_keeps_valid_diffs_alongside_legacy_paths() {
+    use std::{ffi::OsStr, os::unix::ffi::OsStrExt};
+    let fixture = tempfile::tempdir().unwrap();
+    let root = fixture.path();
+    let git = history_fixture(root);
+    let old = root.join(OsStr::from_bytes(b"caf\xe9"));
+    fs::write(&old, "Old\n").unwrap();
+    fs::write(root.join("readme"), "First\n").unwrap();
+    git(&["add", "."]);
+    git(&["commit", "-qm", "Import"]);
+    fs::rename(old, root.join("coffee")).unwrap();
+    fs::write(root.join("readme"), "First\nSecond\n").unwrap();
+    git(&["add", "-A"]);
+    git(&["commit", "-qm", "Normalize names"]);
+    let (repo, _) = Repository::open(root.to_owned(), None).unwrap();
+    let first = repo.commit_changes(None, "HEAD^").unwrap();
+    assert_eq!(first.unavailable, [r"caf\xe9"]);
+    assert_eq!(first.files[0].path, "readme");
+    let second = repo.commit_changes(Some("HEAD^"), "HEAD").unwrap();
+    assert_eq!(second.unavailable, [r"caf\xe9 → coffee"]);
+    assert_eq!(second.files.len(), 1);
+    assert_eq!(second.files[0].counts.unwrap().added, 1);
+    assert!(
+        repo.comparison_patch(&second, &second.files[0])
+            .unwrap()
+            .contains("+Second")
+    );
+    assert!(changes(b":000000 100644 abc abc A\0caf\xe9\0", &[], &[]).is_err());
+}
+
+#[test]
+fn history_pages_keep_the_pinned_tip_after_head_moves() {
+    let fixture = tempfile::tempdir().unwrap();
+    let root = fixture.path();
+    let git = history_fixture(root);
+    let tree = git(&["mktree"]);
+    let first = git(&["commit-tree", &tree, "-m", "First"]);
+    let mut previous = first.clone();
+    for _ in 0..HISTORY_PAGE_SIZE {
+        previous = git(&["commit-tree", &tree, "-p", &previous, "-m", "Page fixture"]);
+    }
+    git(&["update-ref", "HEAD", &previous]);
+    let (repo, _) = Repository::open(root.to_owned(), None).unwrap();
+    let tip = repo.history_tip(None).unwrap().unwrap();
+    let page = repo.history_commits(&tip, 0).unwrap();
+    assert_eq!(page.commits.len(), HISTORY_PAGE_SIZE);
+    assert!(page.has_more);
+    assert_eq!(page.commits[0].id, tip);
+
+    git(&["switch", "--detach", &first]);
+    assert_eq!(
+        repo.history_tip(None).unwrap().as_deref(),
+        Some(first.as_str())
+    );
+    let next = repo.history_commits(&tip, page.commits.len()).unwrap();
+    assert_eq!(next.commits.len(), 1);
+    assert_eq!(next.commits[0].id, first);
+    assert_eq!(page.commits.last().unwrap().parents, [first]);
+    assert!(!next.has_more);
+}
+
+#[test]
+fn history_keeps_missing_parent_at_shallow_boundary() {
+    let fixture = tempfile::tempdir().unwrap();
+    let origin = fixture.path().join("origin");
+    fs::create_dir(&origin).unwrap();
+    let git = history_fixture(&origin);
+    git(&["commit", "--allow-empty", "-m", "Root"]);
+    let parent = git(&["rev-parse", "HEAD"]);
+    git(&["commit", "--allow-empty", "-m", "Shallow tip"]);
+    branch_fixture_git(
+        fixture.path(),
+        &["clone", "--no-local", "--depth=1", "origin", "shallow"],
+    );
+
+    let (repo, _) = Repository::open(fixture.path().join("shallow"), None).unwrap();
+    let tip = repo.history_tip(None).unwrap().unwrap();
+    let page = repo.history_commits(&tip, 0).unwrap();
+    assert_eq!(page.commits.len(), 1);
+    assert_eq!(page.commits[0].parents, [parent]);
+    assert!(repo.history_changes(&page.commits[0], 0).is_err());
+}
+
+#[test]
 fn push_workflow_previews_publishes_and_preserves_a_rejected_commit() {
     let fixture = tempfile::tempdir().unwrap();
     let root = fixture.path().join("worktree");
@@ -116,7 +574,7 @@ fn verify_push_workflow(fixture: &Path) {
     let changes = repo.push_changes(&first, Some(&commits[0])).unwrap();
     assert_eq!(changes.files[0].kind, ChangeKind::Added);
     assert!(
-        repo.push_patch(&changes, &changes.files[0])
+        repo.comparison_patch(&changes, &changes.files[0])
             .unwrap()
             .contains("+First draft")
     );
@@ -193,7 +651,7 @@ fn verify_push_workflow(fixture: &Path) {
     let changes = repo.push_changes(&preview, Some(&commits[1])).unwrap();
     assert_eq!(changes.files[0].path, "story.txt");
     assert!(
-        repo.push_patch(&changes, &changes.files[0])
+        repo.comparison_patch(&changes, &changes.files[0])
             .unwrap()
             .contains("+Second line")
     );

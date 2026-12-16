@@ -4,7 +4,6 @@ use gpui_kit::{
     component::{
         IndexPath, WindowExt,
         dialog::{DialogEntrance, DialogId},
-        diff::{DiffFile, DiffMode, DiffState},
         input::{InputEvent, InputState},
         searchable_list::SearchableVec,
         select::{SelectEvent, SelectState},
@@ -12,9 +11,9 @@ use gpui_kit::{
     *,
 };
 
-use crate::repository::{OutgoingCommit, PushChanges, PushPreview};
+use crate::repository::{OutgoingCommit, PushPreview};
 
-use super::{Review, diff::highlight};
+use super::{Review, comparison};
 
 mod view;
 
@@ -35,18 +34,11 @@ pub(super) struct PushView {
     commit: Option<usize>,
     commit_scroll: UniformListScrollHandle,
     viewport: Size<Pixels>,
-    changes: Option<Arc<PushChanges>>,
-    file: usize,
-    diff: Option<Entity<DiffState>>,
-    mode: Option<DiffMode>,
     loading: Option<Task<()>>,
     more: Option<Task<()>>,
-    loading_files: Option<Task<()>>,
-    loading_diff: Option<Task<()>>,
     writing: Option<Task<()>>,
     error: Option<String>,
     destination_error: Option<String>,
-    preview_error: Option<String>,
     attempt: Option<u64>,
     success: bool,
 }
@@ -61,21 +53,15 @@ impl PushView {
             preview.destination_known() && preview.behind == 0 && preview.count > 0
         })
     }
-
-    fn clear_diff(&mut self) {
-        self.loading_diff = None;
-        self.diff = None;
-        self.preview_error = None;
-    }
-
-    fn clear_files(&mut self) {
-        self.loading_files = None;
-        self.changes = None;
-        self.clear_diff();
-    }
 }
 
 impl Review {
+    fn reset_push(&mut self, cx: &mut Context<Self>) {
+        self.push = PushView::default();
+        self.comparison = Default::default();
+        cx.notify();
+    }
+
     pub(super) fn open_push(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(repo) = self
             .worktree
@@ -91,7 +77,6 @@ impl Review {
         };
         self.push = PushView {
             inputs: Some(inputs.clone()),
-            mode: Some(DiffMode::Unified),
             ..Default::default()
         };
         cx.subscribe(&inputs.remote, |view, _, SelectEvent::Confirm(_), cx| {
@@ -138,10 +123,7 @@ impl Review {
                         .unwrap_or(true)
                 })
                 .on_close(move |_, _, cx| {
-                    let _ = close.update(cx, |review, cx| {
-                        review.push = PushView::default();
-                        cx.notify();
-                    });
+                    let _ = close.update(cx, Review::reset_push);
                 })
         }));
         let repo = repo.with_git_action(
@@ -209,7 +191,7 @@ impl Review {
         self.push.commits.clear();
         self.push.commit = None;
         self.push.commit_scroll = UniformListScrollHandle::default();
-        self.push.clear_files();
+        self.comparison.clear_files();
         self.push.error = None;
         self.push.destination_error = None;
         self.push.attempt = None;
@@ -291,71 +273,11 @@ impl Review {
         }
         let selected = commit.and_then(|row| self.push.commits.get(row).cloned());
         self.push.commit = commit;
-        self.push.clear_files();
-        let repo =
-            repo.with_git_action(self.git_console.history.action("Read outgoing files", true));
-        self.push.loading_files = Some(cx.spawn(async move |view, cx| {
-            let result = cx
-                .background_executor()
-                .spawn(async move { repo.push_changes(&preview, selected.as_deref()) })
-                .await;
-            let _ = view.update(cx, |view, cx| {
-                view.push.loading_files = None;
-                match result {
-                    Ok(changes) => {
-                        view.push.changes = Some(Arc::new(changes));
-                        view.select_push_file(0, cx);
-                    }
-                    Err(error) => view.push.preview_error = Some(error),
-                }
-                cx.notify();
-            });
-        }));
-        cx.notify();
-    }
-
-    fn select_push_file(&mut self, index: usize, cx: &mut Context<Self>) {
-        let (Some(repo), Some(changes)) = (self.worktree.repo.clone(), self.push.changes.clone())
-        else {
-            return;
-        };
-        let Some(file) = changes.files.get(index).cloned() else {
-            return;
-        };
-        self.push.file = index;
-        self.push.clear_diff();
-        let repo =
-            repo.with_git_action(self.git_console.history.action("Read outgoing diff", true));
-        let catalog = self.languages.catalog.clone();
-        self.push.loading_diff = Some(cx.spawn(async move |view, cx| {
-            let result = cx
-                .background_executor()
-                .spawn(async move {
-                    let patch = repo.push_patch(&changes, &file)?;
-                    let files = DiffFile::parse(&patch).map_err(|error| error.to_string())?;
-                    Ok::<_, String>(
-                        files
-                            .into_iter()
-                            .map(|file| highlight(file, &repo, &catalog))
-                            .collect::<Vec<_>>(),
-                    )
-                })
-                .await;
-            let _ = view.update(cx, |view, cx| {
-                view.push.loading_diff = None;
-                match result {
-                    Ok(files) => {
-                        let mode = view.push.mode.unwrap_or(view.diff.mode);
-                        let diff = cx.new(|cx| DiffState::new(files, cx).with_mode(mode));
-                        cx.observe(&diff, |_, _, cx| cx.notify()).detach();
-                        view.push.diff = Some(diff);
-                    }
-                    Err(error) => view.push.preview_error = Some(error),
-                }
-                cx.notify();
-            });
-        }));
-        cx.notify();
+        let action = self.git_console.history.action("Read outgoing files", true);
+        let files = comparison::read(&repo, action, cx, move |repo| {
+            repo.push_changes(&preview, selected.as_deref())
+        });
+        self.load_comparison(files, cx);
     }
 
     fn confirm_push(&mut self, cx: &mut Context<Self>) {
