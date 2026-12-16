@@ -4,7 +4,15 @@ use std::process::{Command, Stdio};
 
 impl Repository {
     pub fn label(&self) -> String {
-        let environment = self.distro.as_deref().map_or_else(
+        format!(
+            "{}  ·  {}",
+            self.environment_label(),
+            self.directory.display()
+        )
+    }
+
+    pub(crate) fn environment_label(&self) -> String {
+        self.distro.as_deref().map_or_else(
             || {
                 if cfg!(windows) {
                     "Windows".into()
@@ -13,8 +21,7 @@ impl Repository {
                 }
             },
             |distro| format!("WSL · {distro}"),
-        );
-        format!("{environment}  ·  {}", self.directory.display())
+        )
     }
 
     pub fn command(&self, program: &str) -> Command {

@@ -16,7 +16,7 @@ The parent file names the capability and exposes its caller-facing operations. C
 | [`app/push.rs`](../src/app/push.rs), [`repository/push.rs`](../src/repository/push.rs) | Push preview, local commit and diff reads, destination validation, and guarded non-force push |
 | [`app/history.rs`](../src/app/history.rs), [`repository/history.rs`](../src/repository/history.rs) | History tab, local branch and tag selection, pinned commit pages, messages and parent selection |
 | [`app/comparison.rs`](../src/app/comparison.rs) | Changed files and highlighted commit diffs shared by History and Push |
-| [`app/recent_folders.rs`](../src/app/recent_folders.rs), [`app/recent_folders/store.rs`](../src/app/recent_folders/store.rs) | Start screen and persisted worktree shortcuts |
+| [`app/recent_folders.rs`](../src/app/recent_folders.rs), [`app/recent_folders/store.rs`](../src/app/recent_folders/store.rs) | Start screen, recent folders menu and persisted worktree shortcuts |
 | [`app/diff.rs`](../src/app/diff.rs) | Selection, diff preparation, split/unified mode, prefetch and cache, GPUI diff snapshots |
 | [`app/git_console.rs`](../src/app/git_console.rs) | Console visibility, command grouping and selection, clipboard, and failure links |
 | [`app/navigation.rs`](../src/app/navigation.rs) | Approval scope, bounded server reuse, Ctrl-click, destination and Back |
@@ -58,7 +58,7 @@ flowchart TD
 
 Opening a CLI path can start a scan while GPUI initializes. Refresh reuses the worktree, restores the selected path when possible, and reconciles comments. The displayed-file watcher polls its revision every two seconds while the view is eligible. A change sets **Changes available** and keeps the visible diff until the user refreshes. The watcher ties its result to the diff entity it inspected.
 
-The start screen reads `recent-folders/folders.json` in local app data on a background worker. It keeps up to 20 resolved worktree locations using the Git root and optional WSL distro. A successful open records its location in the same worker that scanned the worktree. The store merges updates under a file lock and replaces the list atomically. Selecting a recent folder reuses the normal open flow with its saved location.
+The start screen reads `recent-folders/folders.json` in local app data on a background worker. It keeps up to 20 resolved worktree locations using the Git root and optional WSL distro. A successful open records its location in the same worker that scanned the worktree. The store merges updates under a file lock and replaces the list atomically. The start screen and the menu beside Open folder use the same list and open flow. An active review reloads the list when its window regains focus. The scan keeps the previous review until the new worktree opens successfully, then resets the window to Changes.
 
 `app/sidebar_width.rs` stores the shared Changes and History divider width under `sidebar-widths/` in local app data, keyed by the same worktree label as review drafts. The open worker loads the preference. Only a completed divider drag saves it, so layout limits never overwrite it.
 
