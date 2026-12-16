@@ -60,6 +60,8 @@ Opening a CLI path can start a scan while GPUI initializes. Refresh reuses the w
 
 The start screen reads `recent-folders/folders.json` in local app data on a background worker. It keeps up to 20 resolved worktree locations using the Git root and optional WSL distro. A successful open records its location in the same worker that scanned the worktree. The store merges updates under a file lock and replaces the list atomically. Selecting a recent folder reuses the normal open flow with its saved location.
 
+`app/sidebar_width.rs` stores the shared Changes and History divider width under `sidebar-widths/` in local app data, keyed by the same worktree label as review drafts. The open worker loads the preference. Only a completed divider drag saves it, so layout limits never overwrite it.
+
 On selection, `app/diff.rs` reuses a prepared diff or loads a bounded patch on a worker. It verifies the file revision around the read, checking the old name too for a rename. It parses the patch into GPUI Kit `DiffFile`s and asks the languages facade for the syntax name. `app/diff/hunks.rs` indexes the edit runs in the validated patch so the arrows can stop at file boundaries. The pending file selection carries the first or last hunk to reveal after opening. Publication checks the change-list identity and catalog generation. The cache keeps up to six prepared files within an estimated 24 MiB. Adjacent prefetch uses the same path and yields to explicit file selection.
 
 ## Repository and execution host

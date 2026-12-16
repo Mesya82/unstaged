@@ -16,6 +16,8 @@ pub(super) struct Worktree {
     pub(super) repo: Option<Repository>,
     pub(super) changes: Arc<[Change]>,
     scan: Option<Task<()>>,
+    pub(super) sidebar_width: Option<Pixels>,
+    pub(super) width_save: Option<Task<()>>,
     pub(super) stale: bool,
     pub(super) message: Option<String>,
     pub(super) git_failure: Option<u64>,
@@ -194,11 +196,12 @@ impl Review {
                 .background_executor()
                 .spawn(async move {
                     let (result, branch_failure) = scan();
-                    let recent = result
-                        .as_ref()
-                        .ok()
-                        .filter(|_| remember)
-                        .map(|(repo, _)| recent_folders::remember(repo.location()));
+                    let recent = result.as_ref().ok().filter(|_| remember).map(|(repo, _)| {
+                        (
+                            recent_folders::remember(repo.location()),
+                            super::sidebar_width::load(&repo.label()),
+                        )
+                    });
                     let failure = result.is_err().then(|| action.failure_id()).flatten();
                     (result, recent, failure, branch_failure)
                 })
@@ -206,7 +209,8 @@ impl Review {
             let _ = view.update(cx, |view, cx| {
                 view.worktree.scan = None;
                 let branch_write = view.worktree.branch_progress.take().is_some();
-                if let Some(recent) = recent {
+                if let Some((recent, width)) = recent {
+                    view.worktree.sidebar_width = width;
                     view.recent.apply(recent);
                 }
                 match result {

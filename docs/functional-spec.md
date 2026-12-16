@@ -12,6 +12,7 @@ The preview focuses on reviewing changes and handing feedback to coding agents. 
 - Click a row or press Enter on the focused row to open it in **Changes**, including when the worktree is clean. Show opening progress while Git runs. A folder passed on the command line opens directly. Both entry points and the folder picker update recency after a successful open.
 - Load the list from local app data off the UI thread. Git, folder availability checks, and WSL startup for an entry happen when the user opens it. The list persists across restarts and executable replacement.
 - Offer **Remove from recent** on every entry. This removes its saved shortcut. If a folder is unavailable or fails to open, stay on the start screen, show the reason, and let the user retry or choose another folder.
+- Remember the sidebar width for each worktree in local app data. Changes and History share the divider. Start at 272 pixels and limit the displayed width to fit the window. Restore the preferred width when space allows.
 
 ## Review workflow
 
