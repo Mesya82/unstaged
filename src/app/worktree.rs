@@ -37,6 +37,7 @@ impl Review {
         !self.worktree.is_scanning()
             && !self.commit.is_writing()
             && !self.push.is_writing()
+            && !self.dropping_stash()
             && !self.remote_sync.is_running()
             && !self.recent.is_removing()
             && !self.notes.saving()
@@ -59,7 +60,7 @@ impl Review {
             }
             Ok(Err(error)) => {
                 let _ = view.update(cx, |view, cx| {
-                    view.close_history();
+                    view.show_changes();
                     view.show_error(format!("Could not open the folder picker. {error}"));
                     cx.notify();
                 });
@@ -78,7 +79,7 @@ impl Review {
             return;
         }
         if !self.can_leave_notes(cx) {
-            self.close_history();
+            self.show_changes();
             return;
         }
         self.worktree.switching = self.worktree.repo.is_some();
@@ -93,6 +94,7 @@ impl Review {
             || self.worktree.is_scanning()
             || self.commit.is_writing()
             || self.push.is_writing()
+            || self.dropping_stash()
             || self.remote_sync.is_running()
         {
             return;
@@ -124,19 +126,34 @@ impl Review {
         operation: BranchOperation,
         cx: &mut Context<Self>,
     ) {
+        self.write_and_refresh(
+            operation.label(),
+            operation.progress(),
+            move |repo| repo.change_branch(&catalog, operation),
+            cx,
+        );
+    }
+
+    pub(super) fn write_and_refresh(
+        &mut self,
+        label: &'static str,
+        progress: &'static str,
+        edit: impl FnOnce(&Repository) -> Result<()> + Send + 'static,
+        cx: &mut Context<Self>,
+    ) {
         let Some(repo) = self.worktree.repo.clone() else {
             return;
         };
         let previous_path = self.displayed_path();
         self.remote_sync.clear_result();
         self.prepare_scan();
-        self.worktree.branch_progress = Some(operation.progress());
-        let action = self.git_console.history.action(operation.label(), false);
+        self.worktree.branch_progress = Some(progress);
+        let action = self.git_console.history.action(label, false);
         let repo = repo.with_git_action(action.clone());
         let write = action.clone();
         self.scan_worktree(
             move || {
-                let failure = repo.change_branch(&catalog, operation).err().map(|error| {
+                let failure = edit(&repo).err().map(|error| {
                     let id = write.record_failure(&error, &repo.label());
                     (error, id)
                 });
@@ -158,7 +175,7 @@ impl Review {
     }
 
     fn prepare_scan(&mut self) {
-        self.close_history();
+        self.show_changes();
         self.branches = Default::default();
         self.remote_sync.cancel_status_read();
         self.commit.cancel_reads();

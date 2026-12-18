@@ -7,7 +7,7 @@ use std::path::Path;
 use std::process::Command;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-fn branch_fixture_git(root: &Path, args: &[&str]) -> String {
+pub(super) fn branch_fixture_git(root: &Path, args: &[&str]) -> String {
     let output = Command::new("git")
         .arg("-C")
         .arg(root)
@@ -41,7 +41,7 @@ fn history_reads_root_ordinary_and_merge_commits_through_wsl() {
 }
 
 #[cfg(windows)]
-fn wsl_worktree() -> tempfile::TempDir {
+pub(super) fn wsl_worktree() -> tempfile::TempDir {
     let distro = std::env::var("UNSTAGED_TEST_WSL_DISTRO").unwrap();
     let fixture = tempfile::tempdir_in(format!(r"\\wsl.localhost\{distro}\tmp")).unwrap();
     let (directory, _) = location(fixture.path()).unwrap();

@@ -12,6 +12,7 @@ mod push;
 mod recent_folders;
 mod remote_sync;
 mod sidebar_width;
+mod stashes;
 mod view;
 mod worktree;
 
@@ -82,6 +83,7 @@ struct Review {
     push: PushView,
     comparison: comparison::Comparison,
     history: Option<history::History>,
+    stashes: Option<stashes::Stashes>,
     remote_sync: RemoteSync,
 }
 

@@ -61,13 +61,15 @@ impl Render for Review {
                     .when(compact_header, |button| button.small())
                     .label(if self.history.is_some() {
                         "Refresh history"
+                    } else if self.stashes.is_some() {
+                        "Refresh stashes"
                     } else if self.worktree.stale && !icon_header {
                         "Changes available · Refresh"
                     } else {
                         "Refresh"
                     })
                     .when(
-                        self.history.is_none() && self.worktree.stale && icon_header,
+                        self.showing_changes() && self.worktree.stale && icon_header,
                         |button| {
                             button
                                 .icon(gpui_kit::assets::IconName::CircleDot)
@@ -80,11 +82,14 @@ impl Render for Review {
                             || self.notes.saving()
                             || self.commit.is_writing()
                             || self.push.is_writing()
+                            || self.dropping_stash()
                             || self.remote_sync.is_running(),
                     )
                     .on_click(cx.listener(|view, _, window, cx| {
                         if view.history.is_some() {
                             view.open_history(window, cx)
+                        } else if view.stashes.is_some() {
+                            view.open_stashes(true, cx)
                         } else {
                             view.refresh_worktree(cx)
                         }
@@ -131,7 +136,7 @@ impl Render for Review {
                     .when(compact_header, |button| button.small()),
             )
             .children(
-                (self.history.is_none() && self.worktree.repo.is_some()).then(|| {
+                (self.showing_changes() && self.worktree.repo.is_some()).then(|| {
                     self.review_button(cx)
                         .when(compact_header, |button| button.small())
                 }),
@@ -155,7 +160,7 @@ impl Render for Review {
             .bg(theme.background)
             .text_color(theme.foreground)
             .child(header)
-            .when(!self.worktree.switching && self.history.is_none(), |root| {
+            .when(!self.worktree.switching && self.showing_changes(), |root| {
                 root.children(self.resolution_banner(cx))
             })
             .children(self.worktree.open_error.as_ref().map(|(error, failure)| {
@@ -192,7 +197,7 @@ impl Render for Review {
                     .child(worktree)
                     .children(
                         (!self.worktree.switching
-                            && self.history.is_none()
+                            && self.showing_changes()
                             && self.show_review_panel())
                         .then(|| self.review_panel(narrow_review, cx)),
                     ),
@@ -217,6 +222,8 @@ impl Review {
         let theme = cx.theme();
         let diff = if let Some(history) = &self.history {
             self.history_detail(history, cx).into_any_element()
+        } else if let Some(stashes) = &self.stashes {
+            self.stash_detail(stashes, cx).into_any_element()
         } else if self.worktree.repo.is_none() {
             self.recent_folders_view(cx).into_any_element()
         } else if !self.commit.reviewing {
@@ -466,6 +473,11 @@ impl Review {
             .history
             .as_ref()
             .map(|history| self.history_sidebar(history, cx))
+            .or_else(|| {
+                self.stashes
+                    .as_ref()
+                    .map(|stashes| self.stash_sidebar(stashes, cx))
+            })
             .or_else(|| self.changes_sidebar(window, cx))
         {
             let sidebar = div()
@@ -475,7 +487,7 @@ impl Review {
                 .child(self.workspace_tabs(cx))
                 .child(div().min_h_0().flex_1().child(sidebar));
             let window_width = window.viewport_size().width;
-            let available = if self.history.is_none() && self.show_review_panel() && !narrow_review
+            let available = if self.showing_changes() && self.show_review_panel() && !narrow_review
             {
                 window_width - px(332.)
             } else {

@@ -1,6 +1,6 @@
 # Unstaged architecture
 
-Unstaged is a desktop Git client with code navigation in diffs. Reviewing changes is read-only. The branch picker and staging controls start explicit Git writes. One Rust package builds one GPUI desktop executable. The portable Windows distribution supports native worktrees and Linux worktrees inside WSL. Syntax packs are optional ZIPs, and language servers run in the selected worktree's environment. [Functional specification](functional-spec.md) · [Desktop stack decision](adr-001-desktop-git-wsl-lsp.md) · [Architecture decision](adr-002-application-architecture.md)
+Unstaged is a desktop Git client with code navigation in diffs. Reviewing changes is read-only. The branch picker, staging controls and Stashes tab start explicit Git writes. One Rust package builds one GPUI desktop executable. The portable Windows distribution supports native worktrees and Linux worktrees inside WSL. Syntax packs are optional ZIPs, and language servers run in the selected worktree's environment. [Functional specification](functional-spec.md) · [Desktop stack decision](adr-001-desktop-git-wsl-lsp.md) · [Architecture decision](adr-002-application-architecture.md)
 
 ## Source map
 
@@ -16,7 +16,8 @@ The parent file names the capability and exposes its caller-facing operations. C
 | [`app/remote_sync.rs`](../src/app/remote_sync.rs), [`app/remote_sync/`](../src/app/remote_sync), [`repository/remotes.rs`](../src/repository/remotes.rs) | Fetch and Pull actions and views, upstream status, guarded fast-forward, and the scoped commit comparison |
 | [`app/push.rs`](../src/app/push.rs), [`repository/push.rs`](../src/repository/push.rs) | Push preview, local commit and diff reads, destination validation, and guarded non-force push |
 | [`app/history.rs`](../src/app/history.rs), [`repository/history.rs`](../src/repository/history.rs) | History tab, local branch and tag selection, pinned commit pages, messages and parent selection |
-| [`app/comparison.rs`](../src/app/comparison.rs) | Changed files and highlighted commit diffs shared by History and Push |
+| [`app/stashes.rs`](../src/app/stashes.rs), [`app/stashes/view.rs`](../src/app/stashes/view.rs), [`repository/stash.rs`](../src/repository/stash.rs), [`repository/stash_write.rs`](../src/repository/stash_write.rs) | Stash list, preview and dialogs, object selection, guarded save, apply and drop |
+| [`app/comparison.rs`](../src/app/comparison.rs) | Changed files and highlighted commit diffs shared by History, Stashes and Push |
 | [`app/recent_folders.rs`](../src/app/recent_folders.rs), [`app/recent_folders/store.rs`](../src/app/recent_folders/store.rs) | Start screen, recent folders menu and persisted worktree shortcuts |
 | [`app/diff.rs`](../src/app/diff.rs) | Selection, diff preparation, split/unified mode, prefetch and cache, GPUI diff snapshots |
 | [`app/git_console.rs`](../src/app/git_console.rs) | Console visibility, command grouping and selection, clipboard, and failure links |
@@ -61,9 +62,11 @@ Opening a CLI path can start a scan while GPUI initializes. Refresh reuses the w
 
 The start screen reads `recent-folders/folders.json` in local app data on a background worker. It keeps up to 20 resolved worktree locations using the Git root and optional WSL distro. A successful open records its location in the same worker that scanned the worktree. The store merges updates under a file lock and replaces the list atomically. The start screen and the menu beside Open folder use the same list and open flow. An active review reloads the list when its window regains focus. The scan keeps the previous review until the new worktree opens successfully, then resets the window to Changes.
 
-`app/sidebar_width.rs` stores the shared Changes and History divider width under `sidebar-widths/` in local app data, keyed by the same worktree label as review drafts. The open worker loads the preference. Only a completed divider drag saves it, so layout limits never overwrite it.
+`app/sidebar_width.rs` stores the shared Changes, History and Stashes divider width under `sidebar-widths/` in local app data, keyed by the same worktree label as review drafts. The open worker loads the preference. Only a completed divider drag saves it, so layout limits never overwrite it.
 
 On selection, `app/diff.rs` reuses a prepared diff or loads a bounded patch on a worker. It verifies the file revision around the read, checking the old name too for a rename. It parses the patch into GPUI Kit `DiffFile`s and asks the languages facade for the syntax name. `app/diff/hunks.rs` indexes the edit runs in the validated patch so the arrows can stop at file boundaries. The pending file selection carries the first or last hunk to reveal after opening. Publication checks the change-list identity and catalog generation. The cache keeps up to six prepared files within an estimated 24 MiB. Adjacent prefetch uses the same path and yields to explicit file selection.
+
+The Stashes tab pins a preview to the stash object and its first parent. Files captured in a third parent use a separate comparison against the empty tree. The preview and apply action use the saved object ID. Drop rechecks the full list and reflog position under the common Git write lock. Save and Apply return to Changes and rescan the actual worktree even if Git reports a failure.
 
 ## Repository and execution host
 

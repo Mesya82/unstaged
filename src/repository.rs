@@ -13,6 +13,8 @@ mod host;
 mod push;
 mod remotes;
 mod source;
+mod stash;
+mod stash_write;
 mod wsl;
 
 const OUTPUT_LIMIT: usize = 5 * 1024 * 1024;
@@ -65,6 +67,8 @@ pub(crate) use remotes::{
     RemoteStatus, UpstreamComparison,
 };
 pub use source::FileRevision;
+pub(crate) use stash::Stash;
+pub(crate) use stash_write::StashEdit;
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub(crate) struct WorktreeLocation {
@@ -154,18 +158,25 @@ impl Repository {
     }
 
     fn status_output(&self) -> Result<Vec<u8>> {
-        self.run(
-            &[
-                "status",
-                "--porcelain=v2",
-                "-z",
-                "--branch",
-                "--no-ahead-behind",
-                "--no-renames",
-                "--untracked-files=all",
-            ],
-            &[0],
-        )
+        self.status_with_options(&[])
+    }
+
+    fn stash_status(&self) -> Result<Vec<u8>> {
+        self.status_with_options(&["--ignore-submodules=none"])
+    }
+
+    fn status_with_options(&self, options: &[&str]) -> Result<Vec<u8>> {
+        let mut args = vec![
+            "status",
+            "--porcelain=v2",
+            "-z",
+            "--branch",
+            "--no-ahead-behind",
+            "--no-renames",
+            "--untracked-files=all",
+        ];
+        args.extend_from_slice(options);
+        self.run(&args, &[0])
     }
 
     fn with_status(&self, output: &[u8]) -> Result<(Self, Vec<Change>)> {

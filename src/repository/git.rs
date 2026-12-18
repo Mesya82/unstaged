@@ -32,11 +32,43 @@ pub(super) const GIT_OPTIONS: &[&str] = &[
 pub(crate) struct CommitChanges {
     from: String,
     to: String,
+    captured: Option<Box<CommitChanges>>,
     pub(crate) files: Vec<Change>,
     pub(crate) unavailable: Vec<String>,
     pub(crate) exact_moves: HashMap<String, String>,
     pub(crate) file_modes: HashMap<String, String>,
     pub(crate) stats_failure: Option<u64>,
+}
+
+impl CommitChanges {
+    pub(super) fn include_captured(&mut self, mut captured: CommitChanges) {
+        for file in &mut captured.files {
+            file.untracked = true;
+        }
+        self.files.append(&mut captured.files);
+        self.files.sort_by(|left, right| left.path.cmp(&right.path));
+        self.unavailable.append(&mut captured.unavailable);
+        self.stats_failure = self.stats_failure.or(captured.stats_failure);
+        self.captured = Some(Box::new(captured));
+    }
+
+    pub(crate) fn file_mode(&self, file: &Change) -> Option<&str> {
+        let changes = self.for_file(file)?;
+        changes.file_modes.get(&file.path).map(String::as_str)
+    }
+
+    pub(crate) fn exact_move(&self, file: &Change) -> Option<&str> {
+        let changes = self.for_file(file)?;
+        changes.exact_moves.get(&file.path).map(String::as_str)
+    }
+
+    fn for_file(&self, file: &Change) -> Option<&Self> {
+        if file.untracked {
+            self.captured.as_deref()
+        } else {
+            Some(self)
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -132,6 +164,9 @@ impl Repository {
         changes: &CommitChanges,
         file: &Change,
     ) -> Result<String> {
+        let changes = changes
+            .for_file(file)
+            .ok_or("The comparison does not contain captured untracked files.")?;
         let (from, to) = (changes.from.as_str(), changes.to.as_str());
         let mut args = COMMIT_DIFF_OPTIONS.to_vec();
         args.extend_from_slice(&["--src-prefix=a/", "--dst-prefix=b/"]);
@@ -857,6 +892,12 @@ mod fetch_tests {
 }
 
 type Status<'a> = (&'a str, &'a str, Vec<&'a str>, Vec<&'a str>);
+
+pub(super) fn dirty(status: &[u8]) -> bool {
+    status
+        .split(|byte| *byte == 0)
+        .any(|entry| !entry.is_empty() && !entry.starts_with(b"# "))
+}
 
 pub(super) fn status(output: &[u8]) -> Result<Status<'_>> {
     let output = std::str::from_utf8(output).map_err(|_| "Git returned a non-UTF-8 path.")?;
