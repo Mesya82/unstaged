@@ -128,6 +128,15 @@ impl Repository {
     }
 
     pub(super) fn commit_changes(&self, from: Option<&str>, to: &str) -> Result<CommitChanges> {
+        self.commit_changes_at_paths(from, to, &[])
+    }
+
+    pub(super) fn commit_changes_at_paths(
+        &self,
+        from: Option<&str>,
+        to: &str,
+        paths: &[&str],
+    ) -> Result<CommitChanges> {
         let from = match from {
             Some(from) => from.to_owned(),
             None => self.diff_base("(initial)")?,
@@ -138,10 +147,16 @@ impl Repository {
             args.extend_from_slice(COMMIT_DIFF_OPTIONS);
             args.extend_from_slice(options);
             args.extend_from_slice(&[&from, to, "--"]);
+            args.extend_from_slice(paths);
             self.run(&args, &[0])
         };
+        let renames = if paths.len() == 1 {
+            "--no-renames"
+        } else {
+            "-M"
+        };
         let mut stats_failure = None;
-        let output = list(&["--no-abbrev", "--numstat", "-M"]).or_else(|_| {
+        let output = list(&["--no-abbrev", "--numstat", renames]).or_else(|_| {
             // Partial clones can enumerate tree entries without reading missing blobs.
             stats_failure = self
                 .git_action

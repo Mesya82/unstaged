@@ -88,6 +88,8 @@ Fetch writes remote-tracking refs under the same lock. It retrieves objects befo
 
 History pins the selected ref to a commit ID and keeps one page of 100 commits. Selecting a commit loads its message and compares it with its first parent, or the empty tree for a root. Changing parents replaces the file list and diff. Returning to Changes drops the History tasks and preserves the working review. Refresh history resolves the selected ref again.
 
+File history pins the scanned HEAD and baseline path from Changes or the selected commit and destination path from History. It uses the same commit list and comparison pane. Git’s `--follow` can miss renames when `--skip` omits the rename commit, so the file log walks from the pinned tip through the requested page within the Git output cap. At a merge, the walk identifies each parent’s path independently. It excludes shared ancestry from the topic branch only when another parent will cover it. This keeps independent edits from both branches and visits shared ancestry once. The repository records each revision’s path and rename source for the diff. Back restores the previous History selection or returns to Changes.
+
 Push preview reads the configured destination and cached tracking refs on the repository host. It pages commits and loads files and patches on selection. A confirmed push rechecks the source tip, the effective push URL, and the known destination under the write lock. Git receives a single branch refspec, with hooks and credential helpers inherited from the worktree host. Git Console keeps bounded, redacted output from the push.
 
 ## Language packs, syntax, and navigation
