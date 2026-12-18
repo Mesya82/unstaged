@@ -14,14 +14,22 @@ use gpui_kit::{
 
 use super::{
     Review,
+    changes_view::file_parts,
     comparison::{self, ReadFailure, empty},
 };
-use crate::repository::{HISTORY_PAGE_SIZE, HistoryCommit};
+use crate::repository::{Change, HISTORY_PAGE_SIZE, HistoryCommit};
 
 const HEAD: &str = "HEAD · Current checkout";
 
+struct FileHistory {
+    path: String,
+    tip: String,
+    previous: Option<Box<(History, comparison::Comparison)>>,
+}
+
 #[derive(Default)]
 pub(super) struct History {
+    file: Option<FileHistory>,
     reference: Option<String>,
     picker: Option<Entity<SelectState<SearchableVec<SharedString>>>>,
     tip: Option<String>,
@@ -86,6 +94,9 @@ impl Review {
                     .selected(self.history.is_some())
                     .disabled(!self.can_open_folder())
                     .on_click(cx.listener(|view, _, window, cx| {
+                        if view.showing_file_history() {
+                            view.leave_file_history(cx);
+                        }
                         if view.history.is_none() {
                             view.open_history(window, cx);
                         }
@@ -120,10 +131,117 @@ impl Review {
         }
     }
 
+    fn showing_file_history(&self) -> bool {
+        self.history
+            .as_ref()
+            .is_some_and(|history| history.file.is_some())
+    }
+
+    pub(super) fn file_history_target(&self) -> Option<&Change> {
+        if self.history.is_some() {
+            self.comparison.selected_file()
+        } else if let Some(moved) = self.commit.selected_staged_move() {
+            Some(moved)
+        } else if let Some(index) = self.staging_review_index() {
+            self.worktree.changes.get(index)
+        } else if self.commit.reviewing {
+            let index = self
+                .diff
+                .pending
+                .or_else(|| self.diff.current.as_ref().map(|file| file.index))?;
+            self.worktree.changes.get(index)
+        } else {
+            self.commit.selected_change()
+        }
+    }
+
+    pub(super) fn file_history_action(&self, cx: &Context<Self>) -> Option<Div> {
+        if self.stashes.is_some() || self.showing_file_history() {
+            return None;
+        }
+        let target = self.file_history_target();
+        let name = target.map_or("", |file| file_parts(&file.path).1);
+        let busy = self.worktree.repo.as_ref()?.head.is_unborn() && self.history.is_none()
+            || self
+                .history
+                .as_ref()
+                .is_some_and(|h| h.loading.is_some() || h.reading_message.is_some());
+        Some(
+            comparison::pane_header(name.to_owned(), cx).child(
+                Button::new("file-history")
+                    .small()
+                    .outline()
+                    .label("File history")
+                    .tooltip(if let Some(file) = target {
+                        format!("Show history for {}", file.path)
+                    } else {
+                        "Select a file with a commit to browse".into()
+                    })
+                    .disabled(target.is_none() || busy || !self.can_open_folder())
+                    .on_click(cx.listener(|view, _, _, cx| view.open_file_history(cx))),
+            ),
+        )
+    }
+
+    pub(super) fn open_file_history(&mut self, cx: &mut Context<Self>) {
+        let Some(file) = self.file_history_target() else {
+            return;
+        };
+        let (path, tip) = if let Some(history) = &self.history {
+            (
+                file.path.clone(),
+                history.commits[history.selected].id.clone(),
+            )
+        } else {
+            let Some(repo) = &self.worktree.repo else {
+                return;
+            };
+            (file.baseline_path().to_owned(), repo.baseline().to_owned())
+        };
+        // Cancel the previous patch read before reusing the comparison pane.
+        self.comparison.clear_diff();
+        let previous = self
+            .history
+            .take()
+            .map(|history| Box::new((history, std::mem::take(&mut self.comparison))));
+        self.history = Some(History {
+            file: Some(FileHistory {
+                path,
+                tip,
+                previous,
+            }),
+            ..Default::default()
+        });
+        self.read_history_page(None, cx);
+    }
+
+    pub(super) fn leave_file_history(&mut self, cx: &mut Context<Self>) {
+        let Some(file) = self
+            .history
+            .as_mut()
+            .and_then(|history| history.file.take())
+        else {
+            return;
+        };
+        if let Some(previous) = file.previous {
+            let (history, comparison) = *previous;
+            self.history = Some(history);
+            self.comparison = comparison;
+            self.reload_comparison(cx);
+        } else {
+            self.show_changes();
+        }
+        cx.notify();
+    }
+
     pub(super) fn open_history(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(repo) = &self.worktree.repo else {
             return;
         };
+        if self.showing_file_history() {
+            self.read_history_page(None, cx);
+            return;
+        }
         self.stashes = None;
         let action = self.git_console.history.action("List history refs", false);
         let refs = comparison::read(repo, action, cx, |repo| repo.history_refs());
@@ -188,11 +306,19 @@ impl Review {
         let (Some(repo), Some(history)) = (&self.worktree.repo, &mut self.history) else {
             return;
         };
-        let action = self
-            .git_console
-            .history
-            .action("Read commit history", false);
-        let tip = page.and(history.tip.clone());
+        let action = self.git_console.history.action(
+            if history.file.is_some() {
+                "Read file history"
+            } else {
+                "Read commit history"
+            },
+            false,
+        );
+        let file = history.file.as_ref();
+        let path = file.map(|file| file.path.clone());
+        let tip = file
+            .map(|file| file.tip.clone())
+            .or_else(|| page.and(history.tip.clone()));
         if page.is_none() {
             history.commits.clear();
             history.reading_message = None;
@@ -209,7 +335,11 @@ impl Review {
                     None => return Ok::<_, String>(None),
                 },
             };
-            let commits = repo.history_commits(&tip, page * HISTORY_PAGE_SIZE)?;
+            let skip = page * HISTORY_PAGE_SIZE;
+            let commits = match path {
+                Some(path) => repo.file_history_commits(&tip, &path, skip)?,
+                None => repo.history_commits(&tip, skip)?,
+            };
             Ok(Some((tip, commits)))
         });
         history.loading = Some(cx.spawn(async move |view, cx| {
@@ -252,6 +382,7 @@ impl Review {
         history.subject = commit.subject.clone().into();
         history.body = SharedString::default();
 
+        let parent = commit.preview_parent;
         let message = comparison::read(repo, action, cx, move |repo| repo.history_message(&commit));
         history.reading_message = Some(cx.spawn(async move |view, cx| {
             let result = message.await;
@@ -275,7 +406,7 @@ impl Review {
                 }
             });
         }));
-        self.compare_history_parent(0, cx);
+        self.compare_history_parent(parent, cx);
     }
 
     fn compare_history_parent(&mut self, parent: usize, cx: &mut Context<Self>) {
@@ -300,6 +431,52 @@ impl Review {
             .flex()
             .flex_col()
             .bg(theme.sidebar)
+            .children(history.file.as_ref().map(|file| {
+                let back = if file.previous.is_some() {
+                    "Back to History"
+                } else {
+                    "Back to Changes"
+                };
+                div()
+                    .px_2()
+                    .py_1()
+                    .border_b_1()
+                    .border_color(theme.border)
+                    .child(
+                        div().flex().child(
+                            Button::new("leave-file-history")
+                                .small()
+                                .ghost()
+                                .icon(IconName::ArrowLeft)
+                                .label(back)
+                                .on_click(
+                                    cx.listener(|view, _, _, cx| view.leave_file_history(cx)),
+                                ),
+                        ),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(theme.muted_foreground)
+                            .mt_1()
+                            .child(format!("File history · from {}", &file.tip[..8])),
+                    )
+                    .child(
+                        div()
+                            .id("file-history-path")
+                            .text_sm()
+                            .font_semibold()
+                            .truncate()
+                            .child(file_parts(&file.path).1.to_owned())
+                            .tooltip({
+                                let path = file.path.clone();
+                                move |window, cx| {
+                                    gpui_kit::component::tooltip::Tooltip::new(path.clone())
+                                        .build(window, cx)
+                                }
+                            }),
+                    )
+            }))
             .children(history.refs_error.as_ref().map(|error| {
                 let reference = history.reference.as_deref().unwrap_or("HEAD");
                 div()
@@ -324,14 +501,13 @@ impl Review {
             if let Some(error) = &history.error {
                 return sidebar.child(empty(&error.message, cx).flex_col().child(error.link(cx)));
             }
-            return sidebar.child(empty(
-                if history.loading.is_some() {
-                    "Reading history…"
-                } else {
-                    "No commits yet."
-                },
-                cx,
-            ));
+            if history.loading.is_some() {
+                return sidebar.child(empty("Reading history…", cx));
+            }
+            if history.file.is_some() {
+                return sidebar;
+            }
+            return sidebar.child(empty("No commits yet.", cx));
         }
         let page = history.page;
         let list = uniform_list(
@@ -381,6 +557,8 @@ impl Review {
                     .flex()
                     .items_center()
                     .justify_between()
+                    .border_t_1()
+                    .border_color(theme.border)
                     .p_1()
                     .text_xs()
                     .child(
@@ -409,11 +587,11 @@ impl Review {
                             })),
                     )
             }))
-            .child(
+            .children(history.file.is_none().then(|| {
                 self.comparison_files(cx)
                     .border_t_1()
-                    .border_color(theme.border),
-            )
+                    .border_color(theme.border)
+            }))
     }
 
     fn history_row(&self, row: usize, cx: &Context<Self>) -> Div {
@@ -433,7 +611,10 @@ impl Review {
                 .collect::<Vec<_>>()
                 .join(", ")
         };
-        let edge = format!("{} ← {parents}", &commit.id[..8]);
+        let edge = match &commit.file_path {
+            Some(path) => format!("{} · {}", &commit.id[..8], file_parts(path).1),
+            None => format!("{} ← {parents}", &commit.id[..8]),
+        };
         let labels = commit.labels.join("   ");
         let subject = if commit.subject.is_empty() {
             "(No subject)"
@@ -441,9 +622,16 @@ impl Review {
             &commit.subject
         };
         let detail = format!(
-            "{subject}\n{edge}\n{} · {}\n{labels}",
-            commit.author, commit.date
+            "{subject}\n{}\n{} · {}\n{labels}",
+            commit.file_path.as_deref().unwrap_or(&edge),
+            commit.author,
+            commit.date
         );
+        let secondary = if row == history.selected {
+            cx.theme().foreground
+        } else {
+            cx.theme().muted_foreground
+        };
         div().h(px(60.)).px_1().py_px().child(
             Button::new(("history-commit", row))
                 .tab_stop(false)
@@ -451,7 +639,8 @@ impl Review {
                 .ghost()
                 .w_full()
                 .h_full()
-                .px_2()
+                .pl_2()
+                .pr_3()
                 .selected(row == history.selected)
                 .accessibility_label(detail.clone())
                 .tooltip(detail)
@@ -466,7 +655,7 @@ impl Review {
                             div()
                                 .truncate()
                                 .text_xs()
-                                .text_color(cx.theme().muted_foreground)
+                                .text_color(secondary)
                                 .font_family(cx.theme().mono_font_family.clone())
                                 .child(edge),
                         )
@@ -474,12 +663,18 @@ impl Review {
                             div()
                                 .truncate()
                                 .text_xs()
-                                .text_color(if labels.is_empty() {
-                                    cx.theme().muted_foreground
+                                .text_color(if labels.is_empty() || history.file.is_some() {
+                                    secondary
                                 } else {
                                     cx.theme().foreground
                                 })
-                                .child(if labels.is_empty() {
+                                .child(if history.file.is_some() {
+                                    format!(
+                                        "{} · {}",
+                                        commit.date.split('T').next().unwrap_or_default(),
+                                        commit.author
+                                    )
+                                } else if labels.is_empty() {
                                     commit.author.clone()
                                 } else {
                                     labels
@@ -492,6 +687,11 @@ impl Review {
 
     pub(super) fn history_detail(&self, history: &History, cx: &Context<Self>) -> Div {
         let Some(commit) = history.commits.get(history.selected) else {
+            if history.file.is_some() && history.loading.is_none() && history.error.is_none() {
+                return empty("No commits for this path at the selected revision.", cx)
+                    .size_full()
+                    .text_sm();
+            }
             return div().size_full();
         };
         let theme = cx.theme();

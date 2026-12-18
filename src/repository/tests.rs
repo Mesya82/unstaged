@@ -192,6 +192,11 @@ fn verify_history_reads(root: &Path) {
             .contains("+Main line")
     );
     assert!(repo.history_changes(merge_commit, 2).is_err());
+    let file_history = repo.file_history_commits(&tip, "topic.txt", 0).unwrap();
+    assert_eq!(file_history.commits[0].id, merge);
+    let topic_file = repo.history_changes(&file_history.commits[0], 0).unwrap();
+    assert_eq!(topic_file.files.len(), 1);
+    assert_eq!(topic_file.files[0].path, "topic.txt");
 
     let ordinary = page
         .commits
@@ -375,6 +380,7 @@ fn history_shows_symlinks_and_gitlinks_even_when_git_config_hides_them() {
     let root = fixture.path();
     let git = history_fixture(root);
     git(&["config", "diff.ignoreSubmodules", "all"]);
+    git(&["config", "log.showRoot", "false"]);
     git(&["config", "diff.submodule", "log"]);
     let (repo, _) = Repository::open(root.to_owned(), None).unwrap();
     for id in ["a", "b"] {
@@ -395,6 +401,9 @@ fn history_shows_symlinks_and_gitlinks_even_when_git_config_hides_them() {
     assert_eq!(changes.file_modes["lib"], "Submodule · 160000");
     let added = repo.commit_changes(None, "HEAD^").unwrap();
     assert_eq!(added.file_modes["current"], "Symlink · 120000");
+    let tip = repo.history_tip(None).unwrap().unwrap();
+    let history = repo.file_history_commits(&tip, "lib", 0).unwrap();
+    assert_eq!(history.commits.len(), 2);
     let gitlink = changes.files.iter().find(|f| f.path == "lib").unwrap();
     let patch = repo.comparison_patch(&changes, gitlink).unwrap();
     assert!(patch.contains("-Subproject commit aaaa"));
@@ -438,11 +447,21 @@ fn history_pages_keep_the_pinned_tip_after_head_moves() {
     let fixture = tempfile::tempdir().unwrap();
     let root = fixture.path();
     let git = history_fixture(root);
-    let tree = git(&["mktree"]);
-    let first = git(&["commit-tree", &tree, "-m", "First"]);
+    let story = root.join("story");
+    fs::write(&story, "First\n").unwrap();
+    git(&["add", "--", "story"]);
+    let first_tree = git(&["write-tree"]);
+    fs::write(&story, "Second\n").unwrap();
+    git(&["add", "--", "story"]);
+    let second_tree = git(&["write-tree"]);
+    let first = git(&["commit-tree", &first_tree, "-m", "First"]);
     let mut previous = first.clone();
-    for _ in 0..HISTORY_PAGE_SIZE {
-        previous = git(&["commit-tree", &tree, "-p", &previous, "-m", "Page fixture"]);
+    for tree in [&second_tree, &first_tree]
+        .into_iter()
+        .cycle()
+        .take(HISTORY_PAGE_SIZE)
+    {
+        previous = git(&["commit-tree", tree, "-p", &previous, "-m", "Page fixture"]);
     }
     git(&["update-ref", "HEAD", &previous]);
     let (repo, _) = Repository::open(root.to_owned(), None).unwrap();
@@ -451,6 +470,10 @@ fn history_pages_keep_the_pinned_tip_after_head_moves() {
     assert_eq!(page.commits.len(), HISTORY_PAGE_SIZE);
     assert!(page.has_more);
     assert_eq!(page.commits[0].id, tip);
+    let file_page = repo.file_history_commits(&tip, "story", 0).unwrap();
+    assert_eq!(file_page.commits.len(), HISTORY_PAGE_SIZE);
+    assert!(file_page.has_more);
+    assert_eq!(file_page.commits[0].id, tip);
 
     git(&["switch", "--detach", &first]);
     assert_eq!(
@@ -460,8 +483,408 @@ fn history_pages_keep_the_pinned_tip_after_head_moves() {
     let next = repo.history_commits(&tip, page.commits.len()).unwrap();
     assert_eq!(next.commits.len(), 1);
     assert_eq!(next.commits[0].id, first);
-    assert_eq!(page.commits.last().unwrap().parents, [first]);
+    assert_eq!(page.commits.last().unwrap().parents, [first.clone()]);
     assert!(!next.has_more);
+    let file_next = repo
+        .file_history_commits(&tip, "story", HISTORY_PAGE_SIZE)
+        .unwrap();
+    assert_eq!(file_next.commits.len(), 1);
+    assert_eq!(file_next.commits[0].id, first);
+    assert!(!file_next.has_more);
+}
+
+#[test]
+fn file_history_pages_follow_renames_and_scope_the_comparison() {
+    let fixture = tempfile::tempdir().unwrap();
+    let root = fixture.path();
+    let git = history_fixture(root);
+    let previous_path = "old [draft].txt";
+    let path = "current [draft].txt";
+    fs::write(root.join(previous_path), "First draft\n").unwrap();
+    fs::write(root.join("other.txt"), "Other file\n").unwrap();
+    git(&["add", "--all"]);
+    git(&["commit", "-m", "Start"]);
+    let original = git(&["rev-parse", "HEAD"]);
+    git(&["mv", previous_path, path]);
+    git(&["commit", "-m", "Move"]);
+    let renamed = git(&["rev-parse", "HEAD"]);
+
+    fs::write(root.join(path), "Second draft\n").unwrap();
+    fs::write(root.join("other.txt"), "Unrelated content\n").unwrap();
+    git(&["commit", "-am", "Edit both files"]);
+    let edited = git(&["rev-parse", "HEAD"]);
+    git(&["rm", "--", path]);
+    git(&["commit", "-m", "Delete draft"]);
+    let deleted = git(&["rev-parse", "HEAD"]);
+    git(&["commit", "--allow-empty", "-m", "Does not touch the draft"]);
+    let (repo, _) = Repository::open(root.to_owned(), None).unwrap();
+    let tip = repo.history_tip(None).unwrap().unwrap();
+
+    fs::write(root.join(path), "Live replacement\n").unwrap();
+    git(&["add", "--", path]);
+    fs::write(root.join(path), "Unstaged replacement\n").unwrap();
+    let index = fs::read(root.join(".git/index")).unwrap();
+
+    let page = repo.file_history_commits(&tip, path, 0).unwrap();
+    assert!(!page.has_more);
+    assert_eq!(page.commits.len(), 4);
+    for (commit, (id, actual_path, kind, expected_patch)) in page.commits.iter().zip([
+        (deleted, path, ChangeKind::Removed, "-Second draft"),
+        (edited, path, ChangeKind::Modified, "+Second draft"),
+        (
+            renamed,
+            path,
+            ChangeKind::Moved {
+                from: previous_path.into(),
+            },
+            "",
+        ),
+        (
+            original.clone(),
+            previous_path,
+            ChangeKind::Added,
+            "+First draft",
+        ),
+    ]) {
+        assert_eq!(commit.id, id);
+        assert_eq!(commit.file_path.as_deref(), Some(actual_path));
+        let comparison = repo.history_changes(commit, 0).unwrap();
+        assert_eq!(comparison.files.len(), 1);
+        let file = &comparison.files[0];
+        assert_eq!(file.path, actual_path);
+        assert_eq!(file.kind, kind);
+        let patch = repo.comparison_patch(&comparison, file).unwrap();
+        if expected_patch.is_empty() {
+            assert!(patch.is_empty());
+            assert!(comparison.exact_move(file).is_some());
+        } else {
+            assert!(patch.contains(expected_patch));
+        }
+        assert!(!patch.contains("other.txt"));
+    }
+
+    let next = repo.file_history_commits(&tip, path, 3).unwrap();
+    assert_eq!(next.commits.len(), 1);
+    assert_eq!(next.commits[0].id, original);
+    assert_eq!(next.commits[0].file_path.as_deref(), Some(previous_path));
+    assert!(
+        repo.file_history_commits(&tip, "missing.txt", 0)
+            .unwrap()
+            .commits
+            .is_empty()
+    );
+    assert_eq!(fs::read(root.join(".git/index")).unwrap(), index);
+    assert_eq!(
+        fs::read_to_string(root.join(path)).unwrap(),
+        "Unstaged replacement\n"
+    );
+    assert_eq!(repo.history_tip(None).unwrap().unwrap(), tip);
+}
+
+#[test]
+fn file_history_follows_the_branch_that_renamed_the_file() {
+    let fixture = tempfile::tempdir().unwrap();
+    let root = fixture.path();
+    let git = history_fixture(root);
+    fs::write(root.join("old"), "one\ntwo\nthree\nfour\n").unwrap();
+    fs::write(root.join("draft"), "Draft document\n").unwrap();
+    fs::write(root.join("before"), "First paragraph\n").unwrap();
+    fs::write(root.join("retired"), "Obsolete\n").unwrap();
+    fs::write(root.join("old.ts"), "export const oldName = 1;\n").unwrap();
+    git(&["add", "old", "draft", "before", "retired", "old.ts"]);
+    git(&["commit", "-m", "Start"]);
+    git(&["switch", "-c", "topic"]);
+    git(&["mv", "old", "new"]);
+    git(&["mv", "old.ts", "new.ts"]);
+    git(&["rm", "retired"]);
+    git(&["commit", "-m", "Move"]);
+    fs::write(root.join("new"), "one\ntwo\nthree\nfour\nfive\n").unwrap();
+    fs::write(root.join("new.ts"), "export const newName = 1;\n").unwrap();
+    fs::write(root.join("draft"), "Draft document\nMore\n").unwrap();
+    fs::write(root.join("before"), "First paragraph\nMore\n").unwrap();
+    fs::write(root.join("notes"), "Topic notes\n").unwrap();
+    fs::write(root.join("topic-only"), "New on topic\n").unwrap();
+    git(&["add", "notes", "topic-only"]);
+    git(&["commit", "-am", "Edit"]);
+    git(&["switch", "main"]);
+    git(&["mv", "before", "after"]);
+    fs::write(root.join("old"), "ONE\ntwo\nthree\nfour\n").unwrap();
+    git(&["commit", "-am", "Edit original"]);
+    git(&["merge", "--no-ff", "--no-commit", "topic"]);
+    git(&["mv", "draft", "final"]);
+    git(&["mv", "topic-only", "published"]);
+    fs::write(root.join("notes"), "Merged notes\n").unwrap();
+    git(&["commit", "-am", "Resolve notes"]);
+
+    let (repo, _) = Repository::open(root.to_owned(), None).unwrap();
+    let page = repo
+        .file_history_commits(repo.baseline(), "new", 0)
+        .unwrap();
+    assert_eq!(
+        page.commits
+            .iter()
+            .map(|c| c.subject.as_str())
+            .collect::<Vec<_>>(),
+        ["Resolve notes", "Edit", "Move", "Edit original", "Start"]
+    );
+    let moved = repo.history_changes(&page.commits[2], 0).unwrap();
+    assert_eq!(moved.files[0].baseline_path(), "old");
+    assert_eq!(moved.files[0].path, "new");
+    let original = repo.history_changes(&page.commits[3], 0).unwrap();
+    assert_eq!(original.files[0].path, "old");
+    assert!(
+        repo.comparison_patch(&original, &original.files[0])
+            .unwrap()
+            .contains("+ONE")
+    );
+    assert_eq!(page.commits[4].file_path.as_deref(), Some("old"));
+    let older = repo
+        .file_history_commits(repo.baseline(), "new", 2)
+        .unwrap();
+    assert_eq!(older.commits[0].id, page.commits[2].id);
+
+    let published = repo
+        .file_history_commits(repo.baseline(), "published", 0)
+        .unwrap();
+    assert_eq!(published.commits.len(), 2);
+    assert_eq!(
+        published.commits[1].file_path.as_deref(),
+        Some("topic-only")
+    );
+
+    let rewritten = repo
+        .file_history_commits(repo.baseline(), "new.ts", 0)
+        .unwrap();
+    assert_eq!(rewritten.commits.len(), 4);
+    assert_eq!(rewritten.commits[3].file_path.as_deref(), Some("old.ts"));
+
+    let deleted = repo
+        .file_history_commits(repo.baseline(), "retired", 0)
+        .unwrap();
+    assert_eq!(deleted.commits[1].subject, "Move");
+    assert_eq!(
+        repo.history_changes(&deleted.commits[1], 0).unwrap().files[0].kind,
+        ChangeKind::Removed
+    );
+
+    let reverse = repo
+        .file_history_commits(repo.baseline(), "after", 0)
+        .unwrap();
+    assert_eq!(
+        reverse
+            .commits
+            .iter()
+            .map(|c| c.subject.as_str())
+            .collect::<Vec<_>>(),
+        ["Resolve notes", "Edit", "Edit original", "Start"]
+    );
+    assert_eq!(reverse.commits[1].file_path.as_deref(), Some("before"));
+    assert_eq!(reverse.commits[2].file_path.as_deref(), Some("after"));
+
+    let resolved = repo
+        .file_history_commits(repo.baseline(), "final", 0)
+        .unwrap();
+    assert_eq!(resolved.commits.len(), 3);
+    assert_eq!(resolved.commits[0].subject, "Resolve notes");
+    assert_eq!(resolved.commits[1].subject, "Edit");
+    assert_eq!(resolved.commits[1].file_path.as_deref(), Some("draft"));
+    let notes = repo
+        .file_history_commits(repo.baseline(), "notes", 0)
+        .unwrap();
+    assert_eq!(notes.commits[0].subject, "Resolve notes");
+    let resolution = repo.history_changes(&notes.commits[0], 1).unwrap();
+    assert_eq!(resolution.files[0].kind, ChangeKind::Modified);
+}
+
+#[test]
+fn file_history_keeps_main_edits_after_a_rewrite_or_cherry_picked_rename() {
+    let fixture = tempfile::tempdir().unwrap();
+    let root = fixture.path();
+    let git = history_fixture(root);
+    fs::write(root.join("old"), "Base document\n").unwrap();
+    git(&["add", "old"]);
+    git(&["commit", "-m", "Start"]);
+    git(&["switch", "-c", "topic"]);
+    git(&["mv", "old", "new"]);
+    git(&["commit", "-m", "Move"]);
+    git(&["switch", "main"]);
+    git(&["cherry-pick", "-x", "topic"]);
+    fs::write(root.join("new"), "Base document\nMain\n").unwrap();
+    git(&["commit", "-am", "Main edit"]);
+    git(&["merge", "--no-ff", "--no-edit", "topic"]);
+    let (repo, _) = Repository::open(root.to_owned(), None).unwrap();
+    let page = repo
+        .file_history_commits(repo.baseline(), "new", 0)
+        .unwrap();
+    assert_eq!(page.commits[0].preview_parent, 1);
+    assert_eq!(page.commits[2].subject, "Main edit");
+    assert_eq!(
+        repo.history_changes(&page.commits[3], 0).unwrap().files[0].baseline_path(),
+        "old"
+    );
+
+    git(&["switch", "-c", "picked", "main~2"]);
+    git(&["switch", "-c", "notes", "topic"]);
+    fs::write(root.join("notes"), "Notes").unwrap();
+    git(&["add", "notes"]);
+    git(&["commit", "-m", "Notes"]);
+    git(&["switch", "picked"]);
+    git(&["merge", "--no-ff", "--no-edit", "notes"]);
+    let tip = repo.history_tip(None).unwrap().unwrap();
+    let page = repo.file_history_commits(&tip, "new", 0).unwrap();
+    assert_eq!(page.commits.len(), 3);
+    for commit in &page.commits[..2] {
+        let changes = repo.history_changes(commit, 0).unwrap();
+        assert_eq!(changes.files[0].path, "new");
+        assert_eq!(changes.files[0].baseline_path(), "old");
+    }
+
+    git(&["switch", "-c", "range", "main~3"]);
+    git(&["cherry-pick", "-x", "range..main~1"]);
+    git(&["switch", "-c", "extra", "main~1"]);
+    fs::write(root.join("extra"), "Extra").unwrap();
+    git(&["add", "extra"]);
+    git(&["commit", "-m", "Extra"]);
+    git(&["switch", "range"]);
+    git(&["merge", "--no-ff", "--no-edit", "extra"]);
+    let tip = repo.history_tip(None).unwrap().unwrap();
+    let page = repo.file_history_commits(&tip, "new", 0).unwrap();
+    assert_eq!(
+        page.commits
+            .iter()
+            .map(|c| c.subject.as_str())
+            .collect::<Vec<_>>(),
+        ["Main edit", "Move", "Main edit", "Move", "Start"]
+    );
+    assert_ne!(page.commits[0].id, page.commits[2].id);
+
+    git(&["switch", "topic"]);
+    fs::write(root.join("new"), "Rewritten\n").unwrap();
+    git(&["commit", "-am", "Rewrite"]);
+    git(&["switch", "-c", "release", "topic~2"]);
+    fs::write(root.join("old"), "Release\n").unwrap();
+    git(&["commit", "-am", "Release edit"]);
+    let conflict = Command::new("git")
+        .current_dir(root)
+        .args(["merge", "--no-ff", "--no-commit", "topic"])
+        .output()
+        .unwrap();
+    assert_eq!(conflict.status.code(), Some(1));
+    git(&["rm", "old"]);
+    git(&["commit", "-m", "Resolve"]);
+    let tip = repo.history_tip(None).unwrap().unwrap();
+    let page = repo.file_history_commits(&tip, "new", 0).unwrap();
+    assert_eq!(
+        page.commits
+            .iter()
+            .map(|c| c.subject.as_str())
+            .collect::<Vec<_>>(),
+        ["Resolve", "Rewrite", "Move", "Release edit", "Start"]
+    );
+    assert_eq!(page.commits[3].file_path.as_deref(), Some("old"));
+
+    git(&["switch", "topic"]);
+    git(&["merge", "-s", "ours", "-m", "Keep rewrite", "release~1"]);
+    let tip = repo.history_tip(None).unwrap().unwrap();
+    let page = repo.file_history_commits(&tip, "new", 0).unwrap();
+    assert_eq!(
+        page.commits
+            .iter()
+            .map(|c| c.subject.as_str())
+            .collect::<Vec<_>>(),
+        ["Keep rewrite", "Release edit", "Rewrite", "Move", "Start"]
+    );
+}
+
+#[test]
+fn file_history_previews_the_changed_parent_when_a_merge_keeps_ours() {
+    let fixture = tempfile::tempdir().unwrap();
+    let root = fixture.path();
+    let git = history_fixture(root);
+    let path = root.join("file");
+    fs::write(&path, "Base\n").unwrap();
+    git(&["add", "file"]);
+    git(&["commit", "-m", "Start"]);
+    git(&["switch", "-c", "topic"]);
+    fs::write(&path, "Topic\n").unwrap();
+    git(&["commit", "-am", "Topic edit"]);
+    git(&["switch", "main"]);
+    fs::write(&path, "Main\n").unwrap();
+    git(&["commit", "-am", "Main edit"]);
+    git(&["merge", "-Xours", "-m", "Resolve", "topic"]);
+    let (repo, _) = Repository::open(root.to_owned(), None).unwrap();
+    let page = repo
+        .file_history_commits(repo.baseline(), "file", 0)
+        .unwrap();
+    assert_eq!(
+        page.commits
+            .iter()
+            .map(|c| c.subject.as_str())
+            .collect::<Vec<_>>(),
+        ["Resolve", "Topic edit", "Main edit", "Start"]
+    );
+    let merge = &page.commits[0];
+    assert_eq!(merge.preview_parent, 1);
+    let diff = repo.history_changes(merge, merge.preview_parent).unwrap();
+    assert!(
+        repo.comparison_patch(&diff, &diff.files[0])
+            .unwrap()
+            .contains("-Topic")
+    );
+
+    git(&["switch", "topic"]);
+    git(&["rm", "file"]);
+    git(&["commit", "-m", "Delete"]);
+    git(&["switch", "-c", "keep", "main~1"]);
+    git(&["merge", "-s", "ours", "-m", "Keep file", "topic"]);
+    let tip = repo.history_tip(None).unwrap().unwrap();
+    let page = repo.file_history_commits(&tip, "file", 0).unwrap();
+    assert_eq!(
+        page.commits
+            .iter()
+            .map(|c| c.subject.as_str())
+            .collect::<Vec<_>>(),
+        ["Keep file", "Delete", "Topic edit", "Main edit", "Start"]
+    );
+    assert_eq!(
+        repo.history_changes(&page.commits[1], 0).unwrap().files[0].kind,
+        ChangeKind::Removed
+    );
+}
+
+#[test]
+fn file_history_excludes_descendants_after_a_file_becomes_a_directory() {
+    let fixture = tempfile::tempdir().unwrap();
+    let root = fixture.path();
+    let git = history_fixture(root);
+    let story = root.join("story");
+    fs::write(&story, "Draft\n").unwrap();
+    git(&["add", "--all"]);
+    git(&["commit", "-m", "Draft"]);
+    let drafted = git(&["rev-parse", "HEAD"]);
+    fs::remove_file(&story).unwrap();
+    fs::create_dir(&story).unwrap();
+    fs::write(story.join("chapter.txt"), "Chapter\n").unwrap();
+    git(&["add", "--all"]);
+    git(&["commit", "-m", "Divide into chapters"]);
+    let divided = git(&["rev-parse", "HEAD"]);
+    fs::write(story.join("chapter.txt"), "Edited chapter\n").unwrap();
+    git(&["commit", "-am", "Edit chapter"]);
+
+    let (repo, _) = Repository::open(root.to_owned(), None).unwrap();
+    let tip = repo.history_tip(None).unwrap().unwrap();
+    let page = repo.file_history_commits(&tip, "story", 0).unwrap();
+    assert_eq!(page.commits.len(), 2);
+    assert_eq!(page.commits[0].id, divided);
+    assert_eq!(page.commits[1].id, drafted);
+    let comparison = repo.history_changes(&page.commits[0], 0).unwrap();
+    assert_eq!(comparison.files.len(), 1);
+    let file = &comparison.files[0];
+    assert_eq!(file.path, "story");
+    assert_eq!(file.kind, ChangeKind::Removed);
+    let patch = repo.comparison_patch(&comparison, file).unwrap();
+    assert!(patch.contains("-Draft"));
+    assert!(!patch.contains("chapter.txt"));
 }
 
 #[test]

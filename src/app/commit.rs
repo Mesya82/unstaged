@@ -68,7 +68,15 @@ impl CommitView {
             .map_or(0, |index| index.changes(side).len())
     }
 
-    fn selected_change(&self) -> Option<&Change> {
+    pub(super) fn selected_staged_move(&self) -> Option<&Change> {
+        let index = self.index.as_ref()?;
+        let (side, row) = find_staging_path(index, IndexSide::Staged, self.selected_path()?)?;
+        let change = &index.changes(side)[row];
+        (side == IndexSide::Staged && matches!(change.kind, ChangeKind::Moved { .. }))
+            .then_some(change)
+    }
+
+    pub(super) fn selected_change(&self) -> Option<&Change> {
         let (side, row) = self.selected?;
         self.index.as_ref()?.changes(side).get(row)
     }
@@ -178,7 +186,7 @@ impl Review {
         self.reveal_staging_selection();
     }
 
-    fn staging_review_index(&self) -> Option<usize> {
+    pub(super) fn staging_review_index(&self) -> Option<usize> {
         let path = self.commit.selected_path()?;
         self.worktree
             .changes
@@ -1192,8 +1200,9 @@ mod tests {
         };
         git(&["init", "--quiet", "--template=", "--initial-branch=main"]);
         fs::write(fixture.path().join("alpha.txt"), "base\n").unwrap();
-        fs::write(fixture.path().join("file.txt"), "base\n").unwrap();
-        git(&["add", "--", "alpha.txt", "file.txt"]);
+        fs::write(fixture.path().join("original.txt"), "staged\n").unwrap();
+        fs::write(fixture.path().join("previous.txt"), "removed\n").unwrap();
+        git(&["add", "--", "alpha.txt", "original.txt", "previous.txt"]);
         git(&[
             "-c",
             "user.name=Test",
@@ -1205,13 +1214,13 @@ mod tests {
             "-m",
             "Base",
         ]);
-        for path in ["alpha.txt", "file.txt"] {
-            fs::write(fixture.path().join(path), "staged\n").unwrap();
-        }
+        git(&["mv", "original.txt", "file.txt"]);
+        git(&["mv", "previous.txt", "removed.txt"]);
+        fs::remove_file(fixture.path().join("removed.txt")).unwrap();
+        fs::write(fixture.path().join("alpha.txt"), "staged\n").unwrap();
         git(&["add", "--", "alpha.txt", "file.txt"]);
-        for path in ["alpha.txt", "file.txt"] {
-            fs::write(fixture.path().join(path), "working\n").unwrap();
-        }
+        fs::write(fixture.path().join("alpha.txt"), b"caf\xe9\n").unwrap();
+        fs::write(fixture.path().join("file.txt"), "working\n").unwrap();
         let (repo, changes) = Repository::open(fixture.path().to_owned(), None).unwrap();
 
         platform::headless()
@@ -1257,8 +1266,8 @@ mod tests {
                             .update(cx, |_, window, cx| {
                                 window.draw(cx).clear(cx);
                                 let view = review.read(cx);
-                                assert_eq!(view.commit.count(IndexSide::Staged), 2);
-                                assert_eq!(view.commit.count(IndexSide::Unstaged), 2);
+                                assert_eq!(view.commit.count(IndexSide::Staged), 3);
+                                assert_eq!(view.commit.count(IndexSide::Unstaged), 3);
                                 let row = usize::from(side == IndexSide::Unstaged);
                                 assert!(view.commit.selected == Some((side, row)));
                                 assert_eq!(
@@ -1309,21 +1318,93 @@ mod tests {
                         }
                     }
                     window
-                        .update(cx, |_, _, cx| {
+                        .update(cx, |_, window, cx| {
+                            use gpui_kit::{
+                                MouseButton, MouseDownEvent, MouseUpEvent, PlatformInput, point,
+                            };
+                            // File history is right-aligned below the workspace tabs at 760 × 600.
+                            let position = point(px(218.), px(94.));
+                            window.dispatch_event(
+                                PlatformInput::MouseDown(MouseDownEvent {
+                                    button: MouseButton::Left,
+                                    position,
+                                    click_count: 1,
+                                    ..Default::default()
+                                }),
+                                cx,
+                            );
+                            window.dispatch_event(
+                                PlatformInput::MouseUp(MouseUpEvent {
+                                    button: MouseButton::Left,
+                                    position,
+                                    click_count: 1,
+                                    ..Default::default()
+                                }),
+                                cx,
+                            );
+                            assert!(review.read(cx).history.is_some());
+                        })
+                        .unwrap();
+                    for _ in 0..200 {
+                        if review.read_with(cx, |view, _| view.comparison.selected_file().is_some())
+                        {
+                            break;
+                        }
+                        cx.background_executor()
+                            .timer(Duration::from_millis(10))
+                            .await;
+                    }
+                    window
+                        .update(cx, |_, window, cx| {
+                            window.draw(cx).clear(cx);
                             review.update(cx, |view, cx| {
-                                let index = view.staging_review_index().unwrap();
-                                view.select(index, cx);
-                                assert!(view.commit.reviewing);
-                                assert_eq!(view.commit.selected_path(), Some("file.txt"));
-                                view.show_index_diff(cx);
-                                assert!(!view.commit.reviewing);
                                 assert_eq!(
-                                    view.commit.message.as_ref().unwrap().read(cx).value(),
-                                    "Keep this draft"
+                                    view.comparison.selected_file().unwrap().path,
+                                    "original.txt"
                                 );
+                                view.leave_file_history(cx);
+                                assert!(view.showing_changes());
+                                assert_eq!(view.staging_review_index(), Some(1));
+                                assert_eq!(view.commit.selected_path(), Some("file.txt"));
                             });
                         })
                         .unwrap();
+                    for row in [1, 0] {
+                        review.update(cx, |view, cx| view.select(row, cx));
+                        for _ in 0..200 {
+                            if review.read_with(cx, |view, _| view.diff.pending.is_none()) {
+                                break;
+                            }
+                            cx.background_executor()
+                                .timer(Duration::from_millis(10))
+                                .await;
+                        }
+                    }
+                    review.update(cx, |view, cx| {
+                        assert!(view.commit.reviewing);
+                        assert!(
+                            view.navigation
+                                .message
+                                .as_deref()
+                                .unwrap()
+                                .contains("UTF-8")
+                        );
+                        assert_eq!(view.diff.current.as_ref().unwrap().index, 1);
+                        assert_eq!(view.file_history_target().unwrap().path, "alpha.txt");
+                        view.show_index_diff(cx);
+                        assert!(!view.commit.reviewing);
+                        view.select_staging_row(IndexSide::Unstaged, 2, Modifiers::default(), cx);
+                        assert_eq!(view.commit.selected_path(), Some("removed.txt"));
+                        assert_eq!(view.staging_review_index(), None);
+                        assert_eq!(
+                            view.file_history_target().unwrap().baseline_path(),
+                            "previous.txt"
+                        );
+                        assert_eq!(
+                            view.commit.message.as_ref().unwrap().read(cx).value(),
+                            "Keep this draft"
+                        );
+                    });
                     cx.update(|cx| cx.quit());
                     drop(fixture);
                 })

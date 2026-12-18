@@ -485,6 +485,7 @@ impl Review {
                 .flex()
                 .flex_col()
                 .child(self.workspace_tabs(cx))
+                .children(self.file_history_action(cx))
                 .child(div().min_h_0().flex_1().child(sidebar));
             let window_width = window.viewport_size().width;
             let available = if self.showing_changes() && self.show_review_panel() && !narrow_review

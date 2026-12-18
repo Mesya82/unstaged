@@ -61,7 +61,11 @@ pub(super) struct Comparison {
 }
 
 impl Comparison {
-    fn clear_diff(&mut self) {
+    pub(super) fn selected_file(&self) -> Option<&crate::repository::Change> {
+        self.changes.as_ref()?.files.get(self.file)
+    }
+
+    pub(super) fn clear_diff(&mut self) {
         self.loading_diff = None;
         self.diff = None;
         self.error = None;
@@ -371,12 +375,36 @@ impl Review {
         let comparison = &self.comparison;
         let theme = cx.theme();
         let mode = comparison.mode;
-        let path = comparison
-            .changes
-            .as_ref()
-            .and_then(|changes| changes.files.get(comparison.file))
-            .map(|file| file.path.as_str())
-            .unwrap_or("Diff");
+        let header =
+            match comparison.selected_file() {
+                Some(file) if self.history.is_some() => {
+                    let name = file_parts(&file.path).1;
+                    let label = match &file.kind {
+                        ChangeKind::Moved { from } if file_parts(from).1 == name => {
+                            format!("Moved · {name}")
+                        }
+                        ChangeKind::Moved { from } => format!("{} → {name}", file_parts(from).1),
+                        ChangeKind::Added => format!("Added · {name}"),
+                        ChangeKind::Removed => format!("Deleted · {name}"),
+                        _ => name.to_owned(),
+                    };
+                    let detail = match &file.kind {
+                        ChangeKind::Moved { from } => format!("{from} → {}", file.path),
+                        _ => file.path.clone(),
+                    };
+                    pane_header(
+                        div().id("revision-path").truncate().child(label).tooltip(
+                            move |window, cx| {
+                                gpui_kit::component::tooltip::Tooltip::new(detail.clone())
+                                    .build(window, cx)
+                            },
+                        ),
+                        cx,
+                    )
+                }
+                Some(file) => pane_header(file.path.clone(), cx),
+                None => pane_header("Diff", cx),
+            };
         div()
             .flex()
             .flex_col()
@@ -387,7 +415,7 @@ impl Review {
             .when(compact, |pane| pane.border_t_1())
             .when(!compact, |pane| pane.border_l_1())
             .child(
-                pane_header(path, cx)
+                header
                     .children(
                         comparison
                             .changes
@@ -470,6 +498,7 @@ impl Review {
                     .overflow_hidden()
                     .child(if let Some(diff) = &comparison.diff {
                         Diff::new(diff)
+                            .soft_wrap(self.history.is_some())
                             .header_visible(false)
                             .size_full()
                             .into_any_element()
@@ -487,7 +516,10 @@ impl Review {
                         .as_ref()
                         .and_then(|c| c.files.get(comparison.file).and_then(|f| c.exact_move(f)))
                     {
-                        empty(summary, cx).into_any_element()
+                        empty(summary, cx)
+                            .text_sm()
+                            .text_color(theme.foreground)
+                            .into_any_element()
                     } else if let Some(error) = &comparison.error {
                         empty(&error.message, cx)
                             .flex_col()
@@ -538,7 +570,7 @@ pub(super) fn navigable_list(
         }))
 }
 
-pub(super) fn pane_header(label: impl Into<SharedString>, cx: &Context<Review>) -> Div {
+pub(super) fn pane_header(label: impl IntoElement, cx: &Context<Review>) -> Div {
     let theme = cx.theme();
     div()
         .h(px(31.))
@@ -557,7 +589,7 @@ pub(super) fn pane_header(label: impl Into<SharedString>, cx: &Context<Review>) 
                 .truncate()
                 .text_xs()
                 .font_semibold()
-                .child(label.into()),
+                .child(label),
         )
 }
 
@@ -666,7 +698,32 @@ mod tests {
                         })
                         .unwrap();
                 }
-                review.update(cx, |view, _| {
+                review.update(cx, |view, cx| view.open_file_history(cx));
+                for _ in 0..200 {
+                    if review.read_with(cx, |view, _| view.comparison.error.is_some()) {
+                        break;
+                    }
+                    cx.background_executor()
+                        .timer(Duration::from_millis(10))
+                        .await;
+                }
+                review.update(cx, |view, cx| {
+                    assert_eq!(view.comparison.changes.as_ref().unwrap().files.len(), 1);
+                    assert_eq!(
+                        view.comparison.selected_file().unwrap().path,
+                        "story/chapter.txt"
+                    );
+                    assert!(
+                        view.comparison
+                            .error
+                            .as_ref()
+                            .unwrap()
+                            .message
+                            .contains("UTF-8")
+                    );
+                    view.leave_file_history(cx);
+                    assert_eq!(view.comparison.file, 1);
+                    assert_eq!(view.comparison.changes.as_ref().unwrap().files.len(), 2);
                     view.show_changes();
                     assert!(view.comparison.changes.is_none());
                     assert!(view.comparison.error.is_none());
