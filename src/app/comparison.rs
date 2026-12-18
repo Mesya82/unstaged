@@ -115,7 +115,7 @@ impl Review {
         let Some(file) = changes
             .files
             .get(index)
-            .filter(|file| !changes.exact_moves.contains_key(&file.path))
+            .filter(|file| changes.exact_move(file).is_none())
             .cloned()
         else {
             cx.notify();
@@ -124,7 +124,7 @@ impl Review {
         let action = self
             .git_console
             .history
-            .action("Read commit diff", self.history.is_none());
+            .action("Read commit diff", self.showing_changes());
         let catalog = self.languages.catalog.clone();
         let diff = read(repo, action, cx, move |repo| {
             let mut patch = repo.comparison_patch(&changes, &file)?;
@@ -205,16 +205,20 @@ impl Review {
                             .pt_1()
                             .text_xs()
                             .child("Line counts and renames unavailable.")
-                            .children(self.history.is_some().then(|| failure_link(id, cx)))
+                            .children((!self.showing_changes()).then(|| failure_link(id, cx)))
                     }),
             )
             .child(if count == 0 {
                 let message = if comparison.loading_files.is_some() {
                     "Loading files…"
+                } else if comparison.changes.is_some() && self.stashes.is_some() {
+                    "No net changes. The stash may still contain staged edits."
                 } else if comparison.changes.is_some() {
                     "No file changes in this comparison."
                 } else if comparison.error.is_some() {
                     "Could not load changed files."
+                } else if self.stashes.is_some() {
+                    "Select a stash to see its files."
                 } else {
                     "Select a commit to see its files."
                 };
@@ -275,6 +279,7 @@ impl Review {
         };
         let (directory, name) = file_parts(&file.path);
         let (status, color, description) = match &file.kind {
+            ChangeKind::Added if file.untracked => ("?", theme.success, "Captured untracked file"),
             ChangeKind::Added => ("A", theme.success, "Added"),
             ChangeKind::Removed => ("D", theme.danger, "Deleted"),
             ChangeKind::Modified => ("M", theme.muted_foreground, "Modified"),
@@ -286,7 +291,7 @@ impl Review {
         } else {
             format!("{description} · {}", file.path)
         };
-        if let Some(mode) = changes.file_modes.get(&file.path) {
+        if let Some(mode) = changes.file_mode(file) {
             label.push_str(&format!(" · {mode}"));
         }
         if let Some(lines) = file.counts {
@@ -387,8 +392,8 @@ impl Review {
                         comparison
                             .changes
                             .as_ref()
-                            .and_then(|c| c.file_modes.get(path))
-                            .map(|mode| div().text_xs().px_1().child(mode.clone())),
+                            .and_then(|c| c.files.get(comparison.file).and_then(|f| c.file_mode(f)))
+                            .map(|mode| div().text_xs().px_1().child(mode.to_owned())),
                     )
                     .children(comparison.diff.as_ref().and_then(|diff| {
                         if !diff
@@ -480,13 +485,13 @@ impl Review {
                     } else if let Some(summary) = comparison
                         .changes
                         .as_ref()
-                        .and_then(|c| c.exact_moves.get(path))
+                        .and_then(|c| c.files.get(comparison.file).and_then(|f| c.exact_move(f)))
                     {
                         empty(summary, cx).into_any_element()
                     } else if let Some(error) = &comparison.error {
                         empty(&error.message, cx)
                             .flex_col()
-                            .children(self.history.is_some().then(|| error.link(cx)))
+                            .children((!self.showing_changes()).then(|| error.link(cx)))
                             .into_any_element()
                     } else {
                         empty(
@@ -662,7 +667,7 @@ mod tests {
                         .unwrap();
                 }
                 review.update(cx, |view, _| {
-                    view.close_history();
+                    view.show_changes();
                     assert!(view.comparison.changes.is_none());
                     assert!(view.comparison.error.is_none());
                     assert_eq!(view.worktree.changes[0].path, "story/chapter.txt");

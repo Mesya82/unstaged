@@ -66,11 +66,13 @@ impl Review {
                 Button::new("changes-tab")
                     .ghost()
                     .small()
+                    .px_1()
                     .flex_1()
                     .label("Changes")
-                    .selected(self.history.is_none())
+                    .selected(self.showing_changes())
+                    .disabled(self.dropping_stash())
                     .on_click(cx.listener(|view, _, _, cx| {
-                        view.close_history();
+                        view.show_changes();
                         cx.notify();
                     })),
             )
@@ -78,6 +80,7 @@ impl Review {
                 Button::new("history-tab")
                     .ghost()
                     .small()
+                    .px_1()
                     .flex_1()
                     .label("History")
                     .selected(self.history.is_some())
@@ -88,10 +91,31 @@ impl Review {
                         }
                     })),
             )
+            .child(
+                Button::new("stashes-tab")
+                    .ghost()
+                    .small()
+                    .px_1()
+                    .flex_1()
+                    .label("Stashes")
+                    .selected(self.stashes.is_some())
+                    .disabled(!self.can_open_folder())
+                    .on_click(cx.listener(|view, _, _, cx| {
+                        if view.stashes.is_none() {
+                            view.open_stashes(true, cx);
+                        }
+                    })),
+            )
     }
 
-    pub(super) fn close_history(&mut self) {
-        if self.history.take().is_some() {
+    pub(super) fn showing_changes(&self) -> bool {
+        self.history.is_none() && self.stashes.is_none()
+    }
+
+    pub(super) fn show_changes(&mut self) {
+        if !self.showing_changes() {
+            self.history = None;
+            self.stashes = None;
             self.comparison = Default::default();
         }
     }
@@ -100,6 +124,7 @@ impl Review {
         let Some(repo) = &self.worktree.repo else {
             return;
         };
+        self.stashes = None;
         let action = self.git_console.history.action("List history refs", false);
         let refs = comparison::read(repo, action, cx, |repo| repo.history_refs());
         let reference = self.history.as_ref().and_then(|h| h.reference.clone());

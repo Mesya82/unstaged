@@ -285,6 +285,13 @@ impl Review {
                         let selected = path
                             .and_then(|path| find_staging_path(&index, side, path))
                             .or_else(|| {
+                                index
+                                    .changes(IndexSide::Unstaged)
+                                    .iter()
+                                    .position(|change| change.kind == ChangeKind::Conflicted)
+                                    .map(|row| (IndexSide::Unstaged, row))
+                            })
+                            .or_else(|| {
                                 [IndexSide::Staged, IndexSide::Unstaged]
                                     .into_iter()
                                     .find_map(|side| {
@@ -660,6 +667,7 @@ impl Review {
             .commit
             .selected_change()
             .filter(|change| change.kind == ChangeKind::Conflicted);
+        let compact_conflict = conflict.is_some() && window.viewport_size().width < px(760.);
         let comparison = div().flex_1().min_w_0().truncate().text_sm();
         let comparison = if let Some(index) =
             self.commit.index.as_ref().filter(|_| conflict.is_some())
@@ -679,6 +687,7 @@ impl Review {
             comparison
                 .flex()
                 .gap_3()
+                .when(compact_conflict, |row| row.gap_1())
                 .child(side("ours", theme.danger, format!("− {ours}")))
                 .child(side("theirs", theme.success, format!("+ {theirs}")))
         } else {
@@ -726,6 +735,7 @@ impl Review {
                     .gap_2()
                     .border_b_1()
                     .border_color(theme.border)
+                    .when(compact_conflict, |row| row.px_2().gap_1())
                     .child(comparison)
                     .when(conflict.is_some() && self.commit.diff.is_some(), |row| {
                         row.child(self.commit.conflicts.controls(cx))
@@ -734,7 +744,11 @@ impl Review {
                         Button::new("review-file")
                             .ghost()
                             .small()
-                            .label("Review file")
+                            .label(if compact_conflict {
+                                "Review"
+                            } else {
+                                "Review file"
+                            })
                             .tooltip("Compare HEAD to the working tree")
                             .disabled(self.commit_busy())
                             .on_click(cx.listener(move |view, _, _, cx| view.select(index, cx)))

@@ -40,6 +40,22 @@ impl CommitIndex {
             IndexSide::Unstaged => &self.unstaged,
         }
     }
+
+    pub(super) fn matches_stash_save<'a>(
+        &'a self,
+        actual: &'a Self,
+        include_untracked: bool,
+    ) -> bool {
+        let paths = |changes: &'a [Change]| {
+            changes
+                .iter()
+                .filter(move |change| include_untracked || !change.untracked)
+                .map(|change| (&change.path, &change.kind, change.untracked))
+        };
+        self.head == actual.head
+            && self.staged_digest == actual.staged_digest
+            && paths(&self.unstaged).eq(paths(&actual.unstaged))
+    }
 }
 
 pub(crate) enum IndexEdit {
@@ -67,17 +83,45 @@ impl IndexEdit {
 
 impl Repository {
     pub(crate) fn commit_index(&self) -> Result<CommitIndex> {
-        let status = self.status_output()?;
-        let (oid, branch, untracked, conflicts) = git::status(&status)?;
+        self.read_index(&self.status_output()?, false)
+    }
+
+    pub(crate) fn stash_index(&self) -> Result<(CommitIndex, bool)> {
+        let status = self.stash_status()?;
+        Ok((self.stash_index_for(&status)?, git::dirty(&status)))
+    }
+
+    pub(super) fn stash_index_for(&self, status: &[u8]) -> Result<CommitIndex> {
+        // Git saves staged gitlinks but leaves nested worktrees at their current checkout.
+        let mut index = self.read_index(status, true)?;
+        // With --untracked-files=all, directory entries are nested repositories Git skips.
+        index
+            .unstaged
+            .retain(|change| !change.untracked || !change.path.ends_with('/'));
+        Ok(index)
+    }
+
+    fn read_index(&self, status: &[u8], for_stash: bool) -> Result<CommitIndex> {
+        let (oid, branch, untracked, conflicts) = git::status(status)?;
         let head = self.branch_head(oid, branch)?;
         let base = self.diff_base(oid)?;
-        let staged = self.index_diff(IndexSide::Staged, &base)?;
+        let staged = if for_stash {
+            self.index_diff(&["--ignore-submodules=none", "--cached", &base])?
+        } else {
+            self.index_diff(&["--cached", &base])?
+        };
         let staged_digest = Sha256::digest(&staged).into();
         let staged = git::changes(&staged, &[], &[])?;
-        let unstaged = self.index_diff(IndexSide::Unstaged, &base)?;
+        let unstaged = self.index_diff(if for_stash {
+            &["--ignore-submodules=all"]
+        } else {
+            &[]
+        })?;
         let mut unstaged = git::changes(&unstaged, &untracked, &conflicts)?;
-        for change in unstaged.iter_mut().filter(|change| change.untracked) {
-            change.counts = self.untracked_counts(&change.path);
+        if !for_stash {
+            for change in unstaged.iter_mut().filter(|change| change.untracked) {
+                change.counts = self.untracked_counts(&change.path);
+            }
         }
         Ok(CommitIndex {
             head,
@@ -90,7 +134,7 @@ impl Repository {
         })
     }
 
-    fn index_diff(&self, side: IndexSide, base: &str) -> Result<Vec<u8>> {
+    fn index_diff(&self, options: &[&str]) -> Result<Vec<u8>> {
         let mut args = vec![
             "diff",
             "--raw",
@@ -102,9 +146,7 @@ impl Repository {
             "--diff-filter=ADMRT",
         ];
         args.extend_from_slice(git::DIFF_OPTIONS);
-        if side == IndexSide::Staged {
-            args.extend_from_slice(&["--cached", base]);
-        }
+        args.extend_from_slice(options);
         args.push("--");
         self.run(&args, &[0])
     }
@@ -120,7 +162,7 @@ impl Repository {
         }
         let verify_index = || -> Result<()> {
             let actual: [u8; 32] =
-                Sha256::digest(self.index_diff(IndexSide::Staged, &index.base)?).into();
+                Sha256::digest(self.index_diff(&["--cached", &index.base])?).into();
             if actual != index.staged_digest {
                 return Err(OUTDATED.into());
             }
