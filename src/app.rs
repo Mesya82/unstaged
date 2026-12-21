@@ -46,6 +46,8 @@ assets::icon_assets!(
         ArrowDownToLine,
         ArrowUpFromLine,
         CircleDot,
+        CodeXml,
+        MessageSquareText,
         CloudDownload,
         GitBranch
     ]
@@ -161,7 +163,12 @@ fn open_review_window(
             size(px(1120.), px(760.)),
             cx,
         ))),
-        ..Default::default()
+        window_min_size: Some(size(px(440.), px(300.))),
+        #[cfg(target_os = "linux")]
+        window_decorations: Some(WindowDecorations::Client),
+        #[cfg(target_os = "linux")]
+        window_background: WindowBackgroundAppearance::Transparent,
+        ..component::TitleBar::window_options()
     };
     open_window(options, cx, move |window, cx| {
         window.set_window_title(APP_TITLE);
@@ -192,13 +199,7 @@ fn open_review_window(
                 previous_directory = directory.cloned();
                 let title = directory.map_or_else(
                     || APP_TITLE.to_owned(),
-                    |path| {
-                        let name = path
-                            .file_name()
-                            .unwrap_or(path.as_os_str())
-                            .to_string_lossy();
-                        format!("{name} - {APP_TITLE}")
-                    },
+                    |path| format!("{} - {APP_TITLE}", recent_folders::folder_name(path)),
                 );
                 window.set_window_title(&title);
             })

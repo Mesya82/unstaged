@@ -1,5 +1,5 @@
 use gpui_kit::{
-    base::{Disableable as _, StyledExt as _},
+    base::{Disableable as _, Selectable as _, StyledExt as _},
     component::{
         IconName, ResizableState, Sizable as _,
         button::{Button, ButtonVariants as _},
@@ -33,115 +33,9 @@ impl Render for Review {
         }
         let theme = cx.theme();
         let window_width = window.viewport_size().width;
-        let compact_header = window_width < px(760.);
-        let icon_header = window_width < px(620.);
         let narrow_review = window_width < px(1000.);
         let compact_toolbar =
             narrow_review || (self.show_review_panel() && window_width < px(1240.));
-        let header = div()
-            .flex()
-            .items_center()
-            .gap_3()
-            .h(px(44.))
-            .flex_shrink_0()
-            .px_3()
-            .when(compact_header, |header| header.gap_2().px_2())
-            .border_b_1()
-            .border_color(theme.border)
-            .children(
-                (!icon_header || self.worktree.repo.is_none())
-                    .then(|| div().font_semibold().child("Unstaged")),
-            )
-            .children(self.worktree.repo.is_some().then(|| {
-                self.folder_actions(cx)
-                    .when(compact_header, |button| button.small())
-            }))
-            .children(self.worktree.repo.is_some().then(|| {
-                Button::new("refresh-changes")
-                    .when(compact_header, |button| button.small())
-                    .label(if self.history.is_some() {
-                        "Refresh history"
-                    } else if self.stashes.is_some() {
-                        "Refresh stashes"
-                    } else if self.worktree.stale && !icon_header {
-                        "Changes available · Refresh"
-                    } else {
-                        "Refresh"
-                    })
-                    .when(
-                        self.showing_changes() && self.worktree.stale && icon_header,
-                        |button| {
-                            button
-                                .icon(gpui_kit::assets::IconName::CircleDot)
-                                .tooltip("Changes available · Refresh")
-                                .accessibility_label("Changes available · Refresh")
-                        },
-                    )
-                    .disabled(
-                        self.worktree.is_scanning()
-                            || self.notes.saving()
-                            || self.commit.is_writing()
-                            || self.push.is_writing()
-                            || self.dropping_stash()
-                            || self.remote_sync.is_running(),
-                    )
-                    .on_click(cx.listener(|view, _, window, cx| {
-                        if view.history.is_some() {
-                            view.open_history(window, cx)
-                        } else if view.stashes.is_some() {
-                            view.open_stashes(true, cx)
-                        } else {
-                            view.refresh_worktree(cx)
-                        }
-                    }))
-            }))
-            .children(self.worktree.repo.iter().map(|repo| {
-                let label = repo.label();
-                let display = if compact_header {
-                    let name = repo
-                        .directory
-                        .file_name()
-                        .unwrap_or(repo.directory.as_os_str());
-                    format!("{} · {}", name.to_string_lossy(), repo.environment_label())
-                } else {
-                    label.clone()
-                };
-                div()
-                    .id("worktree-environment")
-                    .flex_1()
-                    .min_w_0()
-                    .overflow_hidden()
-                    .whitespace_nowrap()
-                    .text_ellipsis_middle()
-                    .text_sm()
-                    .text_color(theme.muted_foreground)
-                    .child(display)
-                    .tooltip(move |window, cx| Tooltip::new(label.clone()).build(window, cx))
-            }))
-            .child(
-                Button::new("new-window")
-                    .when(compact_header, |button| button.small())
-                    .ghost()
-                    .when(!icon_header, |button| button.label("New window"))
-                    .when(icon_header, |button| {
-                        button
-                            .icon(gpui_kit::assets::IconName::AppWindow)
-                            .tooltip("New window")
-                            .accessibility_label("New window")
-                    })
-                    .on_click(cx.listener(|view, _, _, cx| view.open_new_window(cx))),
-            )
-            .child(
-                self.language_button(cx)
-                    .when(compact_header, |button| button.small()),
-            )
-            .children(
-                (self.showing_changes() && self.worktree.repo.is_some()).then(|| {
-                    self.review_button(cx)
-                        .when(compact_header, |button| button.small())
-                }),
-            );
-
         let worktree = if self.worktree.switching {
             div()
                 .size_full()
@@ -159,7 +53,7 @@ impl Render for Review {
             .flex_col()
             .bg(theme.background)
             .text_color(theme.foreground)
-            .child(header)
+            .child(self.header(window, cx))
             .when(!self.worktree.switching && self.showing_changes(), |root| {
                 root.children(self.resolution_banner(cx))
             })
@@ -212,6 +106,149 @@ impl Render for Review {
 }
 
 impl Review {
+    fn header(&self, window: &Window, cx: &Context<Self>) -> impl IntoElement {
+        let compact = window.viewport_size().width < px(760.);
+        let stale = self.showing_changes() && self.worktree.stale;
+        let refresh = if self.history.is_some() {
+            "Refresh history"
+        } else if self.stashes.is_some() {
+            "Refresh stashes"
+        } else if stale {
+            "Changes available · Refresh"
+        } else {
+            "Refresh"
+        };
+        let left = div()
+            .flex()
+            .items_center()
+            .gap_1()
+            .occlude()
+            .children(
+                self.worktree
+                    .repo
+                    .is_some()
+                    .then(|| self.folder_actions(cx).small()),
+            )
+            .children(self.worktree.repo.is_some().then(|| {
+                Button::new("refresh-changes")
+                    .small()
+                    .ghost()
+                    .icon(IconName::RefreshCw)
+                    .tooltip(refresh)
+                    .accessibility_label(refresh)
+                    .when(stale && !compact, |button| button.label(refresh))
+                    .when(stale && compact, |button| {
+                        button.icon(assets::IconName::CircleDot)
+                    })
+                    .disabled(
+                        self.worktree.is_scanning()
+                            || self.notes.saving()
+                            || self.commit.is_writing()
+                            || self.push.is_writing()
+                            || self.dropping_stash()
+                            || self.remote_sync.is_running(),
+                    )
+                    .on_click(cx.listener(|view, _, window, cx| {
+                        if view.history.is_some() {
+                            view.open_history(window, cx)
+                        } else if view.stashes.is_some() {
+                            view.open_stashes(true, cx)
+                        } else {
+                            view.refresh_worktree(cx)
+                        }
+                    }))
+            }));
+        let title = div()
+            .flex()
+            .flex_1()
+            .min_w_0()
+            .items_center()
+            .justify_center()
+            .gap_2()
+            .overflow_hidden()
+            .whitespace_nowrap()
+            .text_sm();
+        let title = if let Some(repo) = &self.worktree.repo {
+            let label = repo.label();
+            title
+                .id("worktree-environment")
+                .child(
+                    div()
+                        .min_w_0()
+                        .text_ellipsis_middle()
+                        .font_semibold()
+                        .child(super::recent_folders::folder_name(&repo.directory)),
+                )
+                .when(window.viewport_size().width >= px(580.), |title| {
+                    title.child(
+                        div()
+                            .text_color(cx.theme().muted_foreground)
+                            .child(repo.environment_label()),
+                    )
+                })
+                .tooltip(move |window, cx| Tooltip::new(label.clone()).build(window, cx))
+                .into_any_element()
+        } else {
+            title
+                .font_semibold()
+                .child(super::APP_TITLE)
+                .into_any_element()
+        };
+        let right = div()
+            .flex()
+            .items_center()
+            .gap_1()
+            .occlude()
+            .child(
+                Button::new("new-window")
+                    .small()
+                    .ghost()
+                    .icon(assets::IconName::AppWindow)
+                    .tooltip("New window")
+                    .accessibility_label("New window")
+                    .on_click(cx.listener(|view, _, _, cx| view.open_new_window(cx))),
+            )
+            .child(
+                self.language_button(cx)
+                    .small()
+                    .icon(assets::IconName::CodeXml)
+                    .when(!compact, |button| button.label("Languages"))
+                    .tooltip("Languages")
+                    .accessibility_label("Languages"),
+            )
+            .children(
+                (self.showing_changes() && self.worktree.repo.is_some()).then(|| {
+                    self.review_button(compact, cx)
+                        .small()
+                        .icon(assets::IconName::MessageSquareText)
+                        .selected(self.show_review_panel())
+                }),
+            );
+        let actions = div()
+            .flex()
+            .items_center()
+            .gap_2()
+            .pr_3()
+            .child(left)
+            .child(title)
+            .child(right);
+        if cfg!(target_os = "linux") && matches!(window.window_decorations(), Decorations::Server) {
+            return actions
+                .flex_shrink_0()
+                .h(px(44.))
+                .pl_3()
+                .border_b_1()
+                .border_color(cx.theme().border)
+                .into_any_element();
+        }
+        component::TitleBar::new()
+            .h(px(44.))
+            .bg(cx.theme().title_bar)
+            // Keep the title's intrinsic width out of the caption buttons' layout.
+            .child(actions.absolute().inset_0())
+            .into_any_element()
+    }
+
     fn worktree_view(
         &mut self,
         window: &mut Window,

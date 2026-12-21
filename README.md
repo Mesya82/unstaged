@@ -22,7 +22,7 @@ Run this in a desktop terminal as your regular user.
 curl -fsSL https://raw.githubusercontent.com/Mesya82/unstaged/main/install.sh | sh
 ```
 
-The [installer](https://github.com/Mesya82/unstaged/blob/main/install.sh) verifies the SHA-256 checksum for `v0.1.0-beta.1`, installs under `~/.local/opt/unstaged-linux-x64` and creates a shortcut in `~/.local/bin` if the name is available. It needs no sudo access.
+The [installer](https://github.com/Mesya82/unstaged/blob/main/install.sh) verifies the SHA-256 checksum for the version pinned in the script, installs under `~/.local/opt/unstaged-linux-x64` and creates a shortcut in `~/.local/bin` if the name is available. It needs no sudo access.
 
 Follow the printed launch command or run `~/.local/opt/unstaged-linux-x64/unstaged` directly. Pass a worktree path as the first argument to open it immediately.
 
