@@ -12,11 +12,29 @@ Choose the package for your desktop from [GitHub Releases](https://github.com/Me
 
 ### Linux x64
 
-The Linux preview targets **Ubuntu 24.04 LTS on x86-64** with an X11 or Wayland desktop and a working Vulkan driver. Install Git, desktop fonts and the runtime libraries on Ubuntu.
+The Linux preview targets **Ubuntu 24.04 LTS on x86-64** with an X11 or Wayland desktop, Git and a working Vulkan driver. Bazzite x86-64 users can try the same build in Desktop Mode. Bazzite testing is pending.
+
+#### Install with curl
+
+Run this in a desktop terminal as your regular user.
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/Mesya82/unstaged/main/install.sh | sh
+```
+
+The [installer](https://github.com/Mesya82/unstaged/blob/main/install.sh) verifies the SHA-256 checksum for `v0.1.0-beta.1`, installs under `~/.local/opt/unstaged-linux-x64` and creates a shortcut in `~/.local/bin` if the name is available. It needs no sudo access.
+
+Follow the printed launch command or run `~/.local/opt/unstaged-linux-x64/unstaged` directly. Pass a worktree path as the first argument to open it immediately.
+
+#### Ubuntu dependencies
+
+On Ubuntu, install Git, desktop fonts and the runtime libraries with the following command.
 
 ```sh
 sudo apt install git libc6 libgcc-s1 libxcb1 libxkbcommon0 libxkbcommon-x11-0 libwayland-client0 libvulkan1 fonts-dejavu-core
 ```
+
+#### Manual download
 
 Download `unstaged-linux-x64.tar.gz`. From the download directory, extract the archive and launch Unstaged.
 
