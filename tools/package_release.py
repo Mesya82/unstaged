@@ -1,11 +1,13 @@
 #!/usr/bin/env python3
-"""Package the Windows binary, corresponding source, and optional language packs."""
+"""Package Windows and Linux binaries, corresponding source, and optional language packs."""
 
 import argparse
 import hashlib
+import io
 import json
 import re
 import shutil
+import tarfile
 import tomllib
 import unicodedata
 from pathlib import Path
@@ -76,7 +78,7 @@ def pack_catalog(paths: list[Path]) -> bytes:
     return result
 
 
-def third_party_notices(path: Path, project: str) -> str:
+def third_party_notices(path: Path, project: str, platform: str) -> str:
     report = json.loads(path.read_text(encoding="utf-8"))
     sections = []
     for license_entry in report["licenses"]:
@@ -89,32 +91,51 @@ def third_party_notices(path: Path, project: str) -> str:
         if used_by:
             sections.append("\n".join([license_entry["name"], *used_by, "", license_entry["text"]]))
     if not sections:
-        raise ValueError("The Windows dependency license report is empty.")
-    return "Third-party notices for the Windows x64 build\n\n" + "\n\n".join(sections) + "\n"
+        raise ValueError(f"The {platform} dependency license report is empty.")
+    return f"Third-party notices for the {platform} x64 build\n\n" + "\n\n".join(sections) + "\n"
 
 
 def package(inputs: Path, output: Path) -> None:
     project = tomllib.loads((ROOT / "Cargo.toml").read_text(encoding="utf-8"))["package"]
     if not project.get("license"):
         raise ValueError("Declare the project license in Cargo.toml before packaging a release.")
-    executable = inputs / "bin" / f"{project['name']}.exe"
+    windows = inputs / "bin" / f"{project['name']}.exe"
+    linux = inputs / "bin" / project["name"]
     license_path = ROOT / "LICENSE"
     readme = ROOT / "README.md"
     source = inputs / f"{project['name']}-source.tar.gz"
     packs = sorted((inputs / "packs").glob("unstaged-*-wasm.zip"))
-    for path in [executable, license_path, readme, source, *packs]:
+    for path in [windows, linux, license_path, readme, source, *packs]:
         if not path.is_file() or path.stat().st_size == 0:
             raise ValueError(f"Missing or empty release input: {path}")
     catalog = pack_catalog(packs)
-    notices = third_party_notices(inputs / "licenses.json", project["name"])
+    windows_notices = third_party_notices(inputs / "windows.json", project["name"], "Windows")
+    linux_notices = third_party_notices(inputs / "linux.json", project["name"], "Linux")
+    source_info = f"Download {source.name} alongside this archive for the corresponding source.\n"
 
     output.mkdir(parents=True)
     archive_path = output / f"{project['name']}-windows-x64.zip"
     with ZipFile(archive_path, "w", compression=ZIP_DEFLATED) as archive:
-        for path in (executable, license_path, readme):
+        for path in (windows, license_path, readme):
             archive.write(path, path.name)
-        archive.writestr("THIRD-PARTY-NOTICES.txt", notices)
-        archive.writestr("SOURCE.txt", f"Download {source.name} alongside this ZIP for the corresponding source.\n")
+        archive.writestr("THIRD-PARTY-NOTICES.txt", windows_notices)
+        archive.writestr("SOURCE.txt", source_info)
+
+    folder = f"{project['name']}-linux-x64"
+    with tarfile.open(output / f"{folder}.tar.gz", "w:gz") as archive:
+        # GitHub artifact downloads strip executable permissions.
+        with linux.open("rb") as binary:
+            entry = archive.gettarinfo(fileobj=binary, arcname=f"{folder}/{linux.name}")
+            entry.mode = 0o755
+            archive.addfile(entry, binary)
+        for path in (license_path, readme):
+            archive.add(path, f"{folder}/{path.name}")
+        for name, content in (("THIRD-PARTY-NOTICES.txt", linux_notices), ("SOURCE.txt", source_info)):
+            data = content.encode("utf-8")
+            entry = tarfile.TarInfo(f"{folder}/{name}")
+            entry.size = len(data)
+            archive.addfile(entry, io.BytesIO(data))
+
     for path in [source, *packs]:
         shutil.copyfile(path, output / path.name)
 
@@ -130,7 +151,7 @@ def package(inputs: Path, output: Path) -> None:
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("inputs", type=Path, help="directory containing bin/, packs/, licenses.json, and the source archive")
+    parser.add_argument("inputs", type=Path, help="directory containing bin/, packs/, windows.json, linux.json, and the source archive")
     parser.add_argument("output", type=Path, help="new directory for release assets")
     arguments = parser.parse_args()
     package(arguments.inputs, arguments.output)

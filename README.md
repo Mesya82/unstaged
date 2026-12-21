@@ -1,11 +1,36 @@
 # Unstaged
 
-A desktop Git client for reviewing local changes. The first preview runs on Windows and opens both Windows and WSL worktrees.
+Unstaged is a desktop Git client for reviewing local changes on Linux and Windows. The Windows app also opens WSL worktrees.
 
 - Review staged, unstaged, and untracked changes in a split or inline diff.
 - Comment on files or lines and copy the review as Markdown.
 - Highlight code and Ctrl-click to jump to definitions in TypeScript, Angular, and C#. [Language pack setup](https://github.com/Mesya82/unstaged/tree/main/packs)
 
-Extract the Windows release ZIP and open `unstaged.exe`. Install Git in the environment where the worktree lives. [Releases](https://github.com/Mesya82/unstaged/releases)
+## Download and run
+
+Choose the package for your desktop from [GitHub Releases](https://github.com/Mesya82/unstaged/releases).
+
+### Linux x64
+
+The Linux preview targets **Ubuntu 24.04 LTS on x86-64** with an X11 or Wayland desktop and a working Vulkan driver. Install Git, desktop fonts and the runtime libraries on Ubuntu.
+
+```sh
+sudo apt install git libc6 libgcc-s1 libxcb1 libxkbcommon0 libxkbcommon-x11-0 libwayland-client0 libvulkan1 fonts-dejavu-core
+```
+
+Download `unstaged-linux-x64.tar.gz`. From the download directory, extract the archive and launch Unstaged.
+
+```sh
+tar -xzf unstaged-linux-x64.tar.gz
+./unstaged-linux-x64/unstaged
+```
+
+Choose **Open folder** or pass a local worktree path as the first argument. For portable syntax highlighting, put the optional `unstaged-*-wasm.zip` files in `unstaged-linux-x64/language-packs/` and restart the app. Leave the ZIPs intact.
+
+### Windows x64
+
+Extract `unstaged-windows-x64.zip` and open `unstaged.exe`. Install Git in the environment where the worktree lives.
+
+## Build from source
 
 Build with `cargo build --locked`. [Contributing](https://github.com/Mesya82/unstaged/blob/main/CONTRIBUTING.md) · [GPLv3 only](LICENSE)

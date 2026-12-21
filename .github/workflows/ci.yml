@@ -47,7 +47,8 @@ jobs:
   linux:
     name: Linux checks
     runs-on: ubuntu-24.04
-    timeout-minutes: 35
+    needs: packs
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -59,10 +60,25 @@ jobs:
             clang libclang-dev libfontconfig1-dev libvulkan-dev libwayland-dev \
             libxkbcommon-dev libxkbcommon-x11-dev pkg-config
           rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal --component rustfmt
-      - name: Check formatting and run tests
+      - name: Download the Wasm ZIPs
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: wasm-language-packs
+          path: target/language-packs
+      - name: Check formatting, test and build
         run: |
           cargo fmt --all -- --check
-          cargo test --locked
+          cargo test --locked --release
+          export UNSTAGED_TEST_LANGUAGE_PACK_DIR="$PWD/target/language-packs"
+          cargo test --locked --release runtime_packs_highlight -- --ignored
+          cargo build --locked --release
+      - name: Upload the Linux executable
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: linux-x64-binary
+          path: target/release/unstaged
+          if-no-files-found: error
+          retention-days: 7
 
   windows:
     name: Windows x64 release build and tests
