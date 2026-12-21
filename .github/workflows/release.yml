@@ -52,8 +52,8 @@ jobs:
             --status success --limit 1 --json databaseId --jq '.[0].databaseId // empty')
           if [[ -n "$run_id" ]]; then
             artifacts=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$run_id/artifacts" \
-              --jq '[.artifacts[] | select(.expired == false) | .name | select(. == "windows-x64-binary" or . == "wasm-language-packs")] | unique | length')
-            if [[ "$artifacts" == 2 ]]; then
+              --jq '[.artifacts[] | select(.expired == false) | .name | select(. == "linux-x64-binary" or . == "windows-x64-binary" or . == "wasm-language-packs")] | unique | length')
+            if [[ "$artifacts" == 3 ]]; then
               printf 'run-id=%s\n' "$run_id" >> "$GITHUB_OUTPUT"
             fi
           fi
@@ -83,6 +83,12 @@ jobs:
           persist-credentials: false
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
+          name: linux-x64-binary
+          path: target/release-inputs/bin
+          github-token: ${{ github.token }}
+          run-id: ${{ needs.validate.outputs.ci-run-id || github.run_id }}
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
           name: windows-x64-binary
           path: target/release-inputs/bin
           github-token: ${{ github.token }}
@@ -102,9 +108,13 @@ jobs:
             "https://github.com/EmbarkStudios/cargo-about/releases/download/0.9.3/$archive"
           echo "3ad1e94ea1e63d69d1961f4fb15ccbbe9575d906111f96d2cb4dce6df48f71b4  $RUNNER_TEMP/$archive" | sha256sum --check
           tar -xzf "$RUNNER_TEMP/$archive" -C "$RUNNER_TEMP"
-          "$RUNNER_TEMP/cargo-about-0.9.3-x86_64-unknown-linux-musl/cargo-about" about generate \
+          cargo_about="$RUNNER_TEMP/cargo-about-0.9.3-x86_64-unknown-linux-musl/cargo-about"
+          "$cargo_about" about generate --target x86_64-pc-windows-msvc \
             --locked --offline --fail --format json -c tools/release-licenses.toml \
-            -o target/release-inputs/licenses.json
+            -o target/release-inputs/windows.json
+          "$cargo_about" about generate --target x86_64-unknown-linux-gnu \
+            --locked --offline --fail --format json -c tools/release-licenses.toml \
+            -o target/release-inputs/linux.json
           source_dir="$RUNNER_TEMP/unstaged-source"
           mkdir "$source_dir"
           git archive HEAD | tar -x -C "$source_dir"
@@ -114,6 +124,14 @@ jobs:
           )
           tar -czf target/release-inputs/unstaged-source.tar.gz -C "$RUNNER_TEMP" unstaged-source
           python3 tools/package_release.py target/release-inputs target/dist
+      - name: Verify the Linux package
+        run: |
+          tar -xzf target/dist/unstaged-linux-x64.tar.gz -C "$RUNNER_TEMP"
+          package="$RUNNER_TEMP/unstaged-linux-x64"
+          test -x "$package/unstaged"
+          cmp target/release-inputs/bin/unstaged "$package/unstaged"
+          cmp LICENSE "$package/LICENSE"
+          grep -q '^gpui-pre-linux ' "$package/THIRD-PARTY-NOTICES.txt"
       - name: Draft the release on the existing tag
         env:
           GH_TOKEN: ${{ github.token }}
