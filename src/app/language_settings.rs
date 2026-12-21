@@ -160,7 +160,6 @@ impl Review {
     pub(super) fn language_button(&self, cx: &Context<Self>) -> Button {
         Button::new("language-settings")
             .ghost()
-            .label("Languages")
             .on_click(cx.listener(|review, _, window, cx| {
                 if !review.languages.official.requested {
                     review.discover_language_packs(cx);

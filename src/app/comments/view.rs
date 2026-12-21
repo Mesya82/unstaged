@@ -92,9 +92,13 @@ enum CardContent {
 }
 
 impl Review {
-    pub(in crate::app) fn review_button(&self, cx: &Context<Self>) -> Button {
+    pub(in crate::app) fn review_button(&self, compact: bool, cx: &Context<Self>) -> Button {
+        let label = format!("Review ({})", self.notes.draft.notes.len());
         Button::new("review-comments")
-            .label(format!("Review ({})", self.notes.draft.notes.len()))
+            .when(!compact, |button| button.label(label.clone()))
+            .when(compact, |button| {
+                button.tooltip(label.clone()).accessibility_label(label)
+            })
             .disabled(self.worktree.repo.is_none())
             .on_click(cx.listener(|view, _, _, cx| {
                 view.notes.open = !view.notes.open;

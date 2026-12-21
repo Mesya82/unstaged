@@ -43,8 +43,7 @@ impl RecentFolders {
     }
 }
 
-fn folder_name(location: &WorktreeLocation) -> String {
-    let path = &location.directory;
+pub(super) fn folder_name(path: &std::path::Path) -> String {
     path.file_name()
         .unwrap_or(path.as_os_str())
         .to_string_lossy()
@@ -58,7 +57,7 @@ fn folder_labels(location: &WorktreeLocation) -> (String, String) {
         None => path.into_owned(),
     };
 
-    (folder_name(location), details)
+    (folder_name(&location.directory), details)
 }
 
 fn folder_text(name: String, details: String, cx: &App) -> Div {
@@ -79,7 +78,7 @@ fn folder_text(name: String, details: String, cx: &App) -> Div {
 
 impl Review {
     fn open_recent(&mut self, location: WorktreeLocation, cx: &mut Context<Self>) {
-        let name = folder_name(&location);
+        let name = folder_name(&location.directory);
         self.open_worktree(
             move |action| {
                 Repository::open_at(location, Some(action))
