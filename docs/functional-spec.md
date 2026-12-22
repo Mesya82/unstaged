@@ -61,11 +61,12 @@ The proposed MVP resolves definitions from the live worktree, including the work
 
 | Language profile | Release examples |
 | --- | --- |
+| Rust | From a changed `.rs` call site in a Cargo project, jump to a function in another module. |
 | C# / .NET | From a changed `.cs` call site, jump to a definition in a second project in a restored solution. |
 | TypeScript | From a changed `.ts` file, resolve an import through a configured `tsconfig` path alias. |
 | Angular | From external HTML and inline templates, jump from a binding or component selector to its TypeScript definition. Normal TypeScript navigation also works in the same Angular project. |
 
-Distribute TypeScript, C#, and Angular as optional language packs. Read ZIPs in place from a `language-packs` folder beside the portable executable. With no adjacent folder, let users install or remove packs in **Languages**. Register other stdio LSP servers through a user-owned profile manifest. A first-party pack qualifies as supported when its documented project setup and definition scenarios pass on Windows and WSL. Basic diff and history browsing work without a language pack. Highlighting runs in the desktop app and language servers run on the repository host.
+Distribute TypeScript, C#, Rust, and Angular as optional language packs. Read ZIPs in place from a `language-packs` folder beside the portable executable. With no adjacent folder, let users install or remove packs in **Languages**. Register other stdio LSP servers through a user-owned profile manifest. A first-party pack qualifies as supported when its documented project setup and definition scenarios pass on Windows and WSL. Basic diff and history browsing work without a language pack. Highlighting runs in the desktop app and language servers run on the repository host.
 
 Offer verified first-party downloads in **Languages**. Let users select multiple packs and show required dependencies before downloading. Use the downloaded ZIPs directly from the active pack folder, including on subsequent offline launches. [Official language pack download plan](language-pack-download-plan.md)
 

@@ -338,6 +338,29 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "requires rust-analyzer and the generated Rust pack"]
+    fn resolves_fixture_rust_module() {
+        let repo = fixture("UNSTAGED_RUST_FIXTURE");
+        let directory = std::env::var_os("UNSTAGED_TEST_LANGUAGE_PACK_DIR").unwrap();
+        let path = PathBuf::from(directory).join("unstaged-rust-wasm.zip");
+        let pack = crate::languages::packs::Pack::open(&path).unwrap();
+        let lockfile = Path::new("Cargo.lock");
+        let before = repo.source_revision(lockfile).unwrap();
+        let caller = "src/main.rs";
+        let project = pack.manifest.profiles[0]
+            .resolve(&repo, caller, None, None)
+            .unwrap()
+            .unwrap();
+        let mut session = Session::start(&repo, &project).unwrap();
+        let definition = fixture_jump(&mut session, &repo, caller, 4, 16);
+        assert_eq!(repo.source_revision(lockfile).unwrap(), before);
+        assert_eq!(
+            (definition.path.as_str(), definition.line),
+            ("src/greeting.rs", 1)
+        );
+    }
+
+    #[test]
     #[ignore = "requires the C# language server and restored multi-project fixture"]
     fn resolves_fixture_csharp_with_roslyn() {
         let repo = fixture("UNSTAGED_CSHARP_FIXTURE");
