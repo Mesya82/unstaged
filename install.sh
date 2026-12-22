@@ -7,8 +7,8 @@ install_unstaged() {
         exit 1
     fi
 
-    version=v0.1.0-beta.2
-    sha256=642fa0dfe6e66fec6ce2434c33f752134b589505a146345aeeaec04a59a10283
+    version=v0.1.0-beta.3
+    sha256=7742008b252e0121cca2ef8f32b9779b7c214fbfa5e817cc36e5ef1881adc3f0
     package=unstaged-linux-x64
     dest="$HOME/.local/opt/$package"
     bin="$HOME/.local/bin/unstaged"
