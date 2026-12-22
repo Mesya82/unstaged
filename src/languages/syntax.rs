@@ -9,6 +9,13 @@ use std::{
 };
 use tree_sitter::{Language, Parser, WasmStore, wasmtime};
 
+fn matches_extension(path: &Path, extension: &str) -> bool {
+    path.extension()
+        .is_some_and(|ext| ext.eq_ignore_ascii_case(extension))
+        || (extension.eq_ignore_ascii_case("toml")
+            && path.file_name().is_some_and(|name| name == "Cargo.lock"))
+}
+
 impl Syntax {
     fn matches(&self, path: &str, repo: &Repository) -> bool {
         if self.suffixes.iter().any(|suffix| {
@@ -20,10 +27,9 @@ impl Syntax {
             return true;
         }
         let path = Path::new(path);
-        let extension = path.extension().and_then(|ext| ext.to_str()).unwrap_or("");
         self.extensions
             .iter()
-            .any(|ext| ext.eq_ignore_ascii_case(extension))
+            .any(|ext| matches_extension(path, ext))
             && (self.root_hints.is_empty() || repo.language_root(path, &self.root_hints).is_some())
     }
 }
@@ -208,6 +214,23 @@ mod tests {
     }
 
     #[test]
+    fn cargo_lock_also_matches_toml_without_losing_lock_rules() {
+        for path in [
+            "Cargo.toml",
+            "rust-toolchain.toml",
+            "Cargo.lock",
+            "app/Cargo.lock",
+        ] {
+            assert!(matches_extension(Path::new(path), "toml"));
+        }
+        assert!(matches_extension(Path::new("app/Cargo.lock"), "lock"));
+        for path in ["yarn.lock", "other-Cargo.lock"] {
+            assert!(!matches_extension(Path::new(path), "toml"));
+            assert!(matches_extension(Path::new(path), "lock"));
+        }
+    }
+
+    #[test]
     fn validates_wasm_asset_boundaries() {
         let mut syntax: Syntax = serde_json::from_str(r#"{"name":"csharp","extensions":["cs"],"wasm":"grammar/c_sharp.wasm","highlights":"queries/highlights.scm"}"#).unwrap();
         syntax.validate().unwrap();
@@ -245,11 +268,11 @@ mod tests {
 
     #[test]
     #[ignore = "requires generated packs and UNSTAGED_TEST_LANGUAGE_PACK_DIR"]
-    fn runtime_packs_highlight_typescript_tsx_csharp_and_angular() {
+    fn runtime_packs_highlight_samples() {
         use gpui_kit::component::highlighter::{HighlightTheme, SyntaxHighlighter};
         let directory = std::env::var_os("UNSTAGED_TEST_LANGUAGE_PACK_DIR")
             .expect("set generated pack directory");
-        let packs: Vec<_> = ["typescript", "csharp", "angular"]
+        let packs: Vec<_> = ["typescript", "csharp", "angular", "rust"]
             .iter()
             .map(|id| {
                 let path = Path::new(&directory).join(format!("unstaged-{id}-wasm.zip"));
@@ -259,7 +282,15 @@ mod tests {
         {
             let mut state = STATE.lock().unwrap();
             assert!(update_catalog(&mut state, &packs, u64::MAX));
-            for name in ["typescript", "tsx", "csharp", "angular-html"] {
+            let languages = [
+                "typescript",
+                "tsx",
+                "csharp",
+                "angular-html",
+                "rust",
+                "toml",
+            ];
+            for name in languages {
                 ensure_language(&mut state, name, &packs);
                 let language = LanguageRegistry::singleton()
                     .language(name)
@@ -270,7 +301,7 @@ mod tests {
             }
             let resources = state.resources.len();
             state.attempted.clear();
-            for name in ["typescript", "tsx", "csharp", "angular-html"] {
+            for name in languages {
                 ensure_language(&mut state, name, &packs);
             }
             assert_eq!(
@@ -281,6 +312,18 @@ mod tests {
         }
         let theme = HighlightTheme::default_dark();
         let samples = [
+            (
+                "toml",
+                "[[package]]\nname = \"review-fixture\"\nversion = 4",
+                "review-fixture",
+                "4",
+            ),
+            (
+                "rust",
+                r#"fn greeting() { println!("Hello"); }"#,
+                "fn",
+                "Hello",
+            ),
             (
                 "angular-html",
                 "@if (user) { <p>{{ user.name }}</p> }",

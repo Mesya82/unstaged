@@ -4,7 +4,7 @@ Unstaged is a desktop Git client for reviewing local changes on Linux and Window
 
 - Review staged, unstaged, and untracked changes in a split or inline diff.
 - Comment on files or lines and copy the review as Markdown.
-- Highlight code and Ctrl-click to jump to definitions in TypeScript, Angular, and C#. [Language pack setup](https://github.com/Mesya82/unstaged/tree/main/packs)
+- Highlight code and Ctrl-click to jump to definitions in TypeScript, Angular, C#, and Rust. [Language pack setup](https://github.com/Mesya82/unstaged/tree/main/packs)
 
 ## Download and run
 

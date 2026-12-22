@@ -18,6 +18,30 @@ pub struct Session {
     definition_wait_until: Instant,
 }
 
+fn retry_definition(
+    reply: &Value,
+    next: Instant,
+    startup_deadline: Instant,
+    modified_deadline: &mut Option<Instant>,
+) -> bool {
+    let starting = next <= startup_deadline;
+    match reply.pointer("/error/code").and_then(Value::as_i64) {
+        // A slow ContentModified reply can itself take longer than the retry window.
+        Some(-32801) => {
+            let deadline = modified_deadline.get_or_insert_with(|| next + Duration::from_secs(2));
+            starting || next <= *deadline
+        }
+        Some(-32800 | -32802) => starting,
+        Some(_) => false,
+        None => {
+            starting
+                && reply.get("result").is_some_and(|result| {
+                    result.is_null() || result.as_array().is_some_and(Vec::is_empty)
+                })
+        }
+    }
+}
+
 impl Session {
     #[cfg(test)]
     pub fn start(repo: &Repository, project: &Project) -> Result<Self> {
@@ -184,18 +208,14 @@ impl Session {
             "textDocument": { "uri": uri.as_str() },
             "position": position,
         });
-        let deadline = self.definition_wait_until;
-        self.definition_wait_until = Instant::now();
+        let now = Instant::now();
+        let startup_deadline = std::mem::replace(&mut self.definition_wait_until, now);
+        let mut modified_deadline = None;
+        let interval = Duration::from_millis(300);
         let result = loop {
             let reply = self.request("textDocument/definition", params.clone())?;
-            let retryable = reply.get("result").is_some_and(|result| {
-                result.is_null() || result.as_array().is_some_and(Vec::is_empty)
-            }) || matches!(
-                reply.pointer("/error/code").and_then(Value::as_i64),
-                Some(-32800 | -32802)
-            );
-            let interval = Duration::from_millis(300);
-            if !retryable || deadline.saturating_duration_since(Instant::now()) < interval {
+            let next = Instant::now() + interval;
+            if !retry_definition(&reply, next, startup_deadline, &mut modified_deadline) {
                 break self.response_result(reply)?;
             }
             std::thread::sleep(interval);
@@ -387,4 +407,31 @@ fn read_message(input: &mut impl BufRead) -> Result<Value> {
         .read_exact(&mut payload)
         .map_err(|error| error.to_string())?;
     serde_json::from_slice(&payload).map_err(|error| error.to_string())
+}
+
+#[test]
+fn retries_content_modified_after_startup_within_a_bound() {
+    let modified = json!({"error": {"code": -32801}});
+    let startup = Instant::now();
+    let late = startup + Duration::from_secs(10);
+    let mut deadline = None;
+    assert!(retry_definition(&modified, late, startup, &mut deadline));
+    assert!(!retry_definition(
+        &modified,
+        late + Duration::from_secs(3),
+        startup,
+        &mut deadline
+    ));
+    assert!(!retry_definition(
+        &json!({"result": null}),
+        late,
+        startup,
+        &mut deadline
+    ));
+    assert!(!retry_definition(
+        &json!({"error": {"code": -32602}}),
+        startup,
+        startup,
+        &mut deadline
+    ));
 }

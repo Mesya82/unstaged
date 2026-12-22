@@ -10,7 +10,7 @@ import subprocess
 import tempfile
 import zipfile
 
-VERSIONS = {"typescript": "0.23.2", "javascript": "0.23.1", "html": "0.23.2", "css": "0.23.2", "c-sharp": "0.23.5", "angular-html": "1.0.1"}
+VERSIONS = {"typescript": "0.23.2", "javascript": "0.23.1", "html": "0.23.2", "css": "0.23.2", "c-sharp": "0.23.5", "angular-html": "1.0.1", "rust": "0.24.2", "toml-ng": "0.7.0"}
 COMPONENT_VERSION = "0.13.0"
 INLINE = '''
 ((decorator (call_expression function: (identifier) @_decorator
@@ -42,6 +42,20 @@ def profile(identifier):
         windows = {"program": "node.exe", "npm_entry": "typescript-language-server/lib/cli.mjs", "args": ["--stdio"]}
         unix = {"program": "typescript-language-server", "args": ["--stdio"]}
         result = {"id": identifier, "name": "TypeScript", "files": files, "root_hints": ["tsconfig.json", "jsconfig.json"], "commands": {"windows": windows, "wsl": dict(unix, node_environment=True), "unix": unix}, "initialization_options": {"disableAutomaticTypingAcquisition": True, "tsserver": {"useSyntaxServer": "never"}}}
+    elif identifier == "rust":
+        unix = {"program": "rust-analyzer"}
+        result = {
+            "id": identifier, "name": "Rust",
+            "files": [{"suffix": ".rs", "language_id": "rust"}],
+            "root_hints": ["Cargo.toml"], "require_root": True,
+            "commands": {"windows": {"program": "rust-analyzer.exe"}, "wsl": unix, "unix": unix},
+            "retry_empty_definition_ms": 15000,
+            "initialization_options": {
+                "cargo": {"buildScripts": {"enable": False}, "metadataExtraArgs": ["--locked"]},
+                "procMacro": {"enable": False},
+                "checkOnSave": False,
+            },
+        }
     elif identifier == "angular":
         args = ["--stdio", "--ngProbeLocations", "{npm_root}", "--tsProbeLocations", "{npm_root}"]
         unix = {"program": "ngserver", "args": args}
@@ -71,7 +85,7 @@ def build(args):
         raise SystemExit("WASI SDK clang not found; pass --wasi-sdk or set WASI_SDK_PATH")
     checker = Path(__file__).resolve().with_name("check_grammar_wasm.mjs")
     args.output.mkdir(parents=True, exist_ok=True)
-    groups = {"typescript": [("javascript", "js", "javascript"), ("css", "css", "css"), ("html", "html", "html"), ("typescript", "ts", "typescript"), ("tsx", "tsx", "typescript")], "csharp": [("csharp", "cs", "c-sharp")], "angular": [("angular-html", "html", "angular-html")]}
+    groups = {"typescript": [("javascript", "js", "javascript"), ("css", "css", "css"), ("html", "html", "html"), ("typescript", "ts", "typescript"), ("tsx", "tsx", "typescript")], "csharp": [("csharp", "cs", "c-sharp")], "angular": [("angular-html", "html", "angular-html")], "rust": [("rust", "rs", "rust"), ("toml", "toml", "toml-ng")]}
     with tempfile.TemporaryDirectory(prefix="unstaged-grammars-") as temporary:
         work = Path(temporary)
         for identifier, grammars in groups.items():
@@ -120,7 +134,7 @@ def build(args):
                 syntaxes.append(syntax)
                 assets[f"licenses/{crate}.txt"] = (root / "LICENSE" if (root / "LICENSE").exists() else Path(__file__).resolve().parents[1] / "packs/licenses" / (crate + ".txt")).read_bytes()
             assets["licenses/gpui-component-APACHE.txt"] = (component.parents[2] / "LICENSE-APACHE").read_bytes()
-            manifest = {"schema": 2, "id": identifier, "name": {"typescript": "TypeScript and web syntax", "csharp": "C#", "angular": "Angular"}[identifier], "syntaxes": syntaxes, "profiles": [profile(identifier)], "dependencies": ["typescript"] if identifier == "angular" else []}
+            manifest = {"schema": 2, "id": identifier, "name": {"typescript": "TypeScript and web syntax", "csharp": "C#", "angular": "Angular", "rust": "Rust"}[identifier], "syntaxes": syntaxes, "profiles": [profile(identifier)], "dependencies": ["typescript"] if identifier == "angular" else []}
             assets["manifest.json"] = (json.dumps(manifest, indent=2) + "\n").encode()
             assert all(Path(name).suffix in (".wasm", ".scm", ".txt", ".json") for name in assets), "Unexpected executable asset in pack"
             assert "target" not in manifest and all("library" not in syntax and "symbol" not in syntax for syntax in syntaxes)

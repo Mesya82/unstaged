@@ -22,7 +22,7 @@ impl CommandSpec {
                 "--norc",
                 "-c",
                 r#"
-export PATH="$HOME/.local/bin:$HOME/.dotnet/tools:$PATH"
+export PATH="$HOME/.local/bin:$HOME/.dotnet/tools:$HOME/.cargo/bin:$PATH"
 node_environment=$1
 program=$2
 shift 2

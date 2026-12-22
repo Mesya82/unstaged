@@ -2,10 +2,17 @@
 
 | Probe | Position | Expected definition |
 |---|---|---|
+| Rust module call | `rust/src/main.rs`, line 4, `hello` | `rust/src/greeting.rs`, line 1 |
 | C# cross-project call | `dotnet/ReviewApp/ReviewMessage.cs`, line 5, `ExternalGreeting` | `dotnet/ReviewLibrary/Greeting.cs`, line 5 |
 | Angular external template | `angular/src/external.component.html`, line 1, `externalTitle` | `angular/src/external.component.ts`, line 9 |
 | Angular inline template | `angular/src/inline.component.ts`, line 6, `inlineTitle` | `angular/src/inline.component.ts`, line 10 |
 | TypeScript alias import | `angular/src/external.component.ts`, line 9, `reviewTitle` call | `angular/src/title.ts`, line 1 |
+
+For Rust, copy `rust/` to a temporary directory, run `git init` there and set
+`UNSTAGED_RUST_FIXTURE` to its absolute path. With [rust-analyzer and the packs](../../packs/README.md)
+installed, set `UNSTAGED_TEST_LANGUAGE_PACK_DIR` to the generated ZIP directory
+and run `cargo test --locked resolves_fixture_rust_module -- --ignored` from the
+Unstaged repository. This test reads the profile from the Rust ZIP.
 
 Both Angular template probes put an emoji before the reference to exercise UTF-16 LSP coordinates.
 
